@@ -51,9 +51,14 @@ pub(super) fn validate_quote(response: &Value, body: &Value) -> anyhow::Result<(
         }
     }
     let (expected_total, expected_ours) = terms(body)?;
-    // Reject changes to buyer costs or the allocation of our revenue.
+    // Reject changes to buyer costs or the allocation of our revenue. Since
+    // late November 2026, 1Click echoes only the requested app fee for
+    // confidential quotes and no longer itemizes its own 20 bps; accept that
+    // shape too, but never an extra or different fee.
+    let unitemized_provider_fee =
+        body["confidentiality"] == CONFIDENTIALITY && total == expected_ours;
     ensure!(
-        total == expected_total && ours == expected_ours,
+        ours == expected_ours && (total == expected_total || unitemized_provider_fee),
         "Unexpected provider fee split"
     );
     Ok(())
@@ -1071,6 +1076,30 @@ mod tests {
             response["quoteRequest"]["appFees"][1]["fee"] = json!(21);
             assert!(validate_quote(&response, &body).is_err());
         }
+    }
+
+    // 1Click's current confidential echo omits its own provider fee.
+    #[test]
+    fn confidential_quotes_accept_unitemized_provider_fee_only_for_our_exact_share() {
+        let mut body = json!({"confidentiality":"basic"});
+        apply(&mut body, Some("cipherscan.near"));
+        body["appFees"][0]["fee"] = json!(50);
+        let ok = json!({"quoteRequest":{"appFees":[{"recipient":"cipherscan.near","fee":50}]}});
+        validate_quote(&ok, &body).unwrap();
+        for fees in [
+            json!([{"recipient":"cipherscan.near","fee":49}]),
+            json!([{"recipient":"cipherscan.near","fee":70}]),
+            json!([{"recipient":"cipherscan.near","fee":50},{"recipient":"provider.near","fee":5}]),
+            json!([{"recipient":"cipherscan.near","fee":50},{"recipient":"provider.near","fee":21}]),
+            json!([{"recipient":"other.near","fee":50}]),
+            json!([]),
+        ] {
+            assert!(validate_quote(&json!({"quoteRequest":{"appFees":fees}}), &body).is_err());
+        }
+        // Legacy public quotes still require the full requested split.
+        let legacy = json!({"appFees":[{"recipient":"cipherscan.near","fee":250}]});
+        let half = json!({"quoteRequest":{"appFees":[{"recipient":"cipherscan.near","fee":125}]}});
+        assert!(validate_quote(&half, &legacy).is_err());
     }
 
     #[tokio::test]
