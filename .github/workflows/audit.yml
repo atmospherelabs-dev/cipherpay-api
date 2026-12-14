@@ -1,17 +1,37 @@
 name: Security and regression checks
 on:
   push:
+    branches: [main]
+    tags: ["**"]
   pull_request:
+  workflow_dispatch:
   schedule:
     - cron: '0 6 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: "false"
       - run: cargo test --locked
-      - run: cargo install cargo-audit --locked
+      - name: Install pinned cargo-audit binary
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-audit@0.23.0
+          fallback: none
       # Neither package is compiled for our supported server targets. SQLx keeps
       # optional MySQL RSA dependencies in Cargo.lock; atomic-polyfill is for
       # embedded AVR/ARM targets. RUSTSEC-2026-0594 is in cookie::PrivateJar,
