@@ -28,6 +28,7 @@ done
 sha=${1:?usage: stage.sh [--instance NAME] <full-commit-sha>}
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "Pass the full 40-character commit SHA"
 load_instance "$instance"
+check_paths_safe
 [[ $(id -u) == 0 || ${CIPHERPAY_RELEASE_TESTING:-} == 1 ]] || die "Run as root"
 
 # Only commits reachable from main may ship: main must be identical to or ahead of $sha.

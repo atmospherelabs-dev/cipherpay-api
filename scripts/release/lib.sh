@@ -114,6 +114,18 @@ parse_settings() {
     done < "$1"
 }
 
+# Paths root writes to or chowns must not be symlinks, and the releases
+# directory must be root-owned: on mainnet the service account owns $ROOT
+# (SQLite needs to create -wal/-shm next to the database), so it could
+# otherwise point them at files elsewhere for root to change.
+check_paths_safe() {
+    local file
+    for file in "$DATABASE_PATH" "$DATABASE_PATH-wal" "$DATABASE_PATH-shm" "$RELEASES"; do
+        [[ ! -L $file ]] || die "$file is a symlink; refusing"
+    done
+    if [[ -e $RELEASES && ${CIPHERPAY_RELEASE_TESTING:-} != 1 ]]; then check_root_owned "$RELEASES"; fi
+}
+
 # GitHub REST call. Hosts call it without credentials (public repository;
 # 60 requests/hour/IP); CI passes its GITHUB_TOKEN for a higher limit.
 github_api() {

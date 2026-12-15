@@ -20,6 +20,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 load_instance "$instance"
+check_paths_safe
 release=$(realpath "${1:?usage: activate.sh [--instance NAME] <release-dir>}")
 [[ $release == "$RELEASES"/* ]] || die "$release is not under $RELEASES"
 [[ $(id -u) == 0 ]] || die "Run as root"
@@ -68,7 +69,7 @@ trap recover ERR
 as_service_user env -i PATH=/usr/bin:/bin DATABASE_URL="sqlite:$DATABASE_PATH" RUST_LOG=cipherpay=info \
     "$release/cipherpay" --check-database > "$release/database-live.log" 2>&1
 for file in "$DATABASE_PATH" "$DATABASE_PATH-wal" "$DATABASE_PATH-shm"; do
-    if [[ -f $file ]]; then chown "$SERVICE_USER:$SERVICE_GROUP" "$file"; fi
+    if [[ -f $file && ! -L $file ]]; then chown --no-dereference "$SERVICE_USER:$SERVICE_GROUP" "$file"; fi
 done
 
 install -d -m 755 "$DROPIN_DIR"

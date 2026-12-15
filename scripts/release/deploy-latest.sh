@@ -89,6 +89,7 @@ main() {
     done
     require_trusted_self
     load_instance "$instance"
+    check_paths_safe
     [[ $(id -u) == 0 ]] || die "Run as root"
 
     exec 9> "/run/lock/cipherpay-deploy-$INSTANCE.lock"

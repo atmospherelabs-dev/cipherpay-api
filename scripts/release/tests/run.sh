@@ -157,6 +157,19 @@ ln -s "$release_dir/status.sh" "$work/sbin/cipherpay-status"
 symlinked_status() { (source "$work/sbin/cipherpay-status"; load_instance mainnet; assess_drift '{"status":"identical"}'); }
 expect "symlinked command finds lib.sh" 0 symlinked_status
 
+# --- symlinked paths --------------------------------------------------------
+sroot=$work/opt/symlinked
+mkdir -p "$sroot/releases"
+printf 'ROOT=%s\n' "$sroot" > "$CIPHERPAY_RELEASE_CONFIG_DIR/symlinked.env"
+paths_safe() { (source ./lib.sh; load_instance symlinked; check_paths_safe); }
+expect "real database and releases paths pass" 0 paths_safe
+ln -s /etc/hostname "$sroot/cipherpay.db"
+expect "symlinked database is refused" 1 paths_safe
+rm "$sroot/cipherpay.db"; ln -s /etc/hostname "$sroot/cipherpay.db-wal"
+expect "symlinked WAL file is refused" 1 paths_safe
+rm "$sroot/cipherpay.db-wal"; mv "$sroot/releases" "$sroot/real-releases"; ln -s "$sroot/real-releases" "$sroot/releases"
+expect "symlinked releases directory is refused" 1 paths_safe
+
 # --- trust checks ----------------------------------------------------------
 untrusted() { (unset CIPHERPAY_RELEASE_TESTING; source ./lib.sh; check_root_owned "$work/live.db"); }
 if [[ $(id -u) != 0 ]]; then expect "files not owned by root are untrusted" 1 untrusted; fi
