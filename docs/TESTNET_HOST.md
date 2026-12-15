@@ -21,25 +21,30 @@ State on 2026-12-15 (from the NU8 release log; re-check before starting):
 
 Do this **after mainnet NU8 activation** (height 3,685,000), in this order.
 
-## 1. GitHub (owner)
+## 1. GitHub (owner) — done 2026-12-15
 
-1. Protect `main` (a ruleset or branch protection): require a pull request,
-   block force pushes and deletion. Attestations prove "built by
-   `release-build.yml` from `refs/heads/main`", which means little while anyone
-   with write access can push to `main`. Today `main` is unprotected.
-2. Create the Environment **`mainnet`** (Settings → Environments):
-   - Required reviewers: the owner. Turn off "Allow administrators to
-     bypass".
-   - Deployment branches: selected branches, `main` only.
-   `promote-mainnet.yml` refuses to run while the Environment has no required
-   reviewer, because GitHub creates a missing Environment unprotected.
-3. Merge the three deploy-flow PRs in order (health build info → release
-   tooling → promotion/monitoring). The first `main` build after the tooling
-   PR is the first attested build (it has `provenance.sigstore.json`).
-   Earlier builds, including `24e43a6`, cannot be staged by the new scripts.
-4. Run **Deploy monitor** once by hand. Until both hosts run a build that
-   reports `build.commit`, it fails with "build commit unknown". That is
-   expected.
+- **`main` is protected** by the ruleset "Protect main" (id 29613319): changes
+  only through a pull request (0 approvals required, since there is one
+  maintainer), no force pushes, no deletion, and no bypass, admins included.
+  Attestations prove "built by `release-build.yml` from `refs/heads/main`",
+  which is only as strong as this rule.
+- **Environment `mainnet`**: required reviewer Kenbak, administrators cannot
+  bypass, deployment branches `main` only. Self-review is allowed, because the
+  same person dispatches and approves. `promote-mainnet.yml` refuses to run if
+  the Environment ever loses its required reviewer, because GitHub recreates a
+  missing Environment unprotected.
+- The three deploy-flow PRs (#18–#20) are merged. `build-5d2125a…` is the
+  first attested build. Earlier builds, including `24e43a6`, have no
+  `provenance.sigstore.json` and cannot be staged by the new scripts.
+- **Deploy monitor** fails with "build commit unknown" until both hosts run a
+  build that reports `build.commit`. That is expected.
+
+To check the settings later:
+
+```bash
+gh api repos/atmospherelabs-dev/cipherpay-api/rules/branches/main --jq '.[].type'
+gh api repos/atmospherelabs-dev/cipherpay-api/environments/mainnet --jq '{can_admins_bypass, rules: [.protection_rules[].type]}'
+```
 
 ## 2. Install the helpers (both hosts)
 
