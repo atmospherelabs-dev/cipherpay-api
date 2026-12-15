@@ -12,7 +12,8 @@
 #   both only after the key was decoded and an address derived. Health alone
 #   missed the zipher-cli 0.3.0 UFVK incident.
 set -uo pipefail
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+# Resolve symlinks: /usr/local/sbin/cipherpay-* point at the installed scripts.
+here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 export CIPHERPAY_RELEASE_TESTING=1 CIPHERPAY_RELEASE_CONFIG_DIR=/nonexistent
 # shellcheck source=scripts/release/status.sh
 source "$here/status.sh"

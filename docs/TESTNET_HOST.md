@@ -16,8 +16,9 @@ State on 2026-12-15 (from the NU8 release log; re-check before starting):
   `/root/cipherpay-testnet-releases/20261215-24e43a6/cipherpay`. The old
   source checkout `/root/cipherpay-api-testnet` is still on disk. UFW denies
   incoming except 22, 80, 443 (tcp) and 443 (udp). Caddy serves
-  `api.testnet.cipherpay.app`. A 2026-10-24 check saw local health endpoints
-  on 3080 and 3081 on this host; confirm which unit owns which.
+  `api.testnet.cipherpay.app` → `localhost:3080`. Testnet listens on
+  127.0.0.1:3080 and staging on 127.0.0.1:3081. Testnet's `.env` sets
+  `ENCRYPTION_KEY`, and all six tracked data migrations are applied.
 
 Do this **after mainnet NU8 activation** (height 3,685,000), in this order.
 
@@ -82,7 +83,7 @@ To update the helpers later: `git fetch`, review
 
 ## 3. Migrate testnet to a non-root service
 
-Commands use `cipherpay-testnet`, `/opt/cipherpay-testnet` and port **3081**.
+Commands use `cipherpay-testnet`, `/opt/cipherpay-testnet` and port **3080**.
 Substitute what step 3.1 shows.
 
 ### 3.1 Inspect and back up
@@ -92,7 +93,7 @@ systemctl cat cipherpay-testnet.service            # WorkingDirectory, Environme
 sudo cat /proc/$(systemctl show -p MainPID --value cipherpay-testnet)/environ | tr '\0' '\n' | grep -E '^(DATABASE_URL|API_HOST|API_PORT|NETWORK)='
 sudo ss -ltnp | grep -E ':308[0-9]'
 grep -n -A3 api.testnet.cipherpay.app /etc/caddy/Caddyfile
-curl -s http://127.0.0.1:3081/api/health | jq -c '{status, checks: .checks.database}'
+curl -s http://127.0.0.1:3080/api/health | jq -c '{status, checks: .checks.database}'
 ```
 
 Note the real database file (the relative `DATABASE_URL` is resolved
@@ -121,7 +122,7 @@ Settings go into `/etc/cipherpay-testnet/cipherpay.env` (root:cipherpay-testnet,
 ```
 DATABASE_URL=sqlite:/opt/cipherpay-testnet/data/cipherpay.db
 API_HOST=127.0.0.1
-API_PORT=3081
+API_PORT=3080
 ```
 
 Keep the values out of shell history and logs: edit the file with
@@ -208,7 +209,7 @@ sudo systemctl daemon-reload
 sudo systemctl start cipherpay-testnet.service
 systemd-analyze security cipherpay-testnet.service | tail -1
 ps -o user= -p "$(systemctl show -p MainPID --value cipherpay-testnet)"   # cipherpay-testnet
-curl -s http://127.0.0.1:3081/api/health | jq -c '{status, database: .checks.database, scanner: .checks.scanner}'
+curl -s http://127.0.0.1:3080/api/health | jq -c '{status, database: .checks.database, scanner: .checks.scanner}'
 curl -s https://api.testnet.cipherpay.app/api/health | jq -c .status
 ```
 

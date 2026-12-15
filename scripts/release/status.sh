@@ -8,7 +8,8 @@
 # Exit 2: the running build is dirty, unknown, or not on main.
 # Exit 3: stale (main is further ahead than the limits above).
 set -euo pipefail
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+# Resolve symlinks: /usr/local/sbin/cipherpay-* point at the installed scripts.
+here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # shellcheck source=scripts/release/lib.sh
 source "$here/lib.sh"
 

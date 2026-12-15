@@ -10,7 +10,8 @@
 # cipherpay-activate. Run only the installed copy (see install.sh): nothing from
 # the downloaded release is executed as root.
 set -euo pipefail
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+# Resolve symlinks: /usr/local/sbin/cipherpay-* point at the installed scripts.
+here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # shellcheck source=scripts/release/lib.sh
 source "$here/lib.sh"
 require_trusted_self
