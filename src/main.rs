@@ -2,6 +2,7 @@ mod addresses;
 mod api;
 mod api_keys;
 mod billing;
+mod build_info;
 mod config;
 mod crosschain;
 mod crypto;
@@ -55,52 +56,21 @@ async fn main() -> anyhow::Result<()> {
             "Database has {} foreign-key violations",
             violations.len()
         );
+        // Startup data migrations need ENCRYPTION_KEY and rewrite rows, so this
+        // check does not run them. Report which ones the next start would run;
+        // the release scripts decide whether that is allowed.
+        let pending = db::pending_data_migrations(&pool).await?;
         println!("Database migrations, integrity and foreign keys: OK");
+        println!("pending_data_migrations={}", pending.join(","));
         return Ok(());
     }
 
     let config = config::Config::from_env()?;
     config.validate()?;
     let pool = db::create_pool(&config.database_url).await?;
-    if config.encryption_key.is_empty() {
-        tracing::info!("ENCRYPTION_KEY not set; running legacy data migrations without tracking");
-        db::migrate_encrypt_ufvks(&pool, &config.encryption_key).await?;
-        db::migrate_ufvk_to_uivk(&pool, &config.encryption_key).await?;
-        db::migrate_encrypt_webhook_secrets(&pool, &config.encryption_key).await?;
-        db::migrate_encrypt_recovery_emails(&pool, &config.encryption_key).await?;
-        db::migrate_blind_index_to_hmac(&pool, &config.encryption_key).await?;
-    } else {
-        db::run_tracked_migration(&pool, "data_encrypt_ufvks_v2026_04_07", || async {
-            db::migrate_encrypt_ufvks(&pool, &config.encryption_key).await
-        })
-        .await?;
-        db::run_tracked_migration(&pool, "data_ufvk_to_uivk_v2026_04_07", || async {
-            db::migrate_ufvk_to_uivk(&pool, &config.encryption_key).await
-        })
-        .await?;
-        db::run_tracked_migration(
-            &pool,
-            "data_encrypt_webhook_secrets_v2026_04_07",
-            || async { db::migrate_encrypt_webhook_secrets(&pool, &config.encryption_key).await },
-        )
-        .await?;
-        db::run_tracked_migration(
-            &pool,
-            "data_encrypt_recovery_emails_v2026_04_07",
-            || async { db::migrate_encrypt_recovery_emails(&pool, &config.encryption_key).await },
-        )
-        .await?;
-        db::run_tracked_migration(&pool, "data_blind_index_to_hmac_v2026_04_07", || async {
-            db::migrate_blind_index_to_hmac(&pool, &config.encryption_key).await
-        })
-        .await?;
-        db::run_tracked_migration(
-            &pool,
-            "data_blind_index_fix_key_decode_v2026_06_12",
-            || async { db::migrate_blind_index_to_hmac(&pool, &config.encryption_key).await },
-        )
-        .await?;
-    }
+    db::run_startup_data_migrations(&pool, &config.encryption_key).await?;
+    build_info::init();
+
     // Internal client for ZecBlock (carries X-Service-Key)
     let mut scanner_headers = reqwest::header::HeaderMap::new();
     scanner_headers.insert(

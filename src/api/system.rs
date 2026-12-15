@@ -107,6 +107,7 @@ pub async fn health(
     let body = serde_json::json!({
         "status": status,
         "service": "cipherpay",
+        "build": crate::build_info::json(),
         "checks": checks,
     });
 
