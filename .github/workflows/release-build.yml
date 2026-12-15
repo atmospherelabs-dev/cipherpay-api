@@ -1,8 +1,10 @@
 name: Release Build
 
-# Builds the production binary for every commit on main, so the server never
-# compiles (1 vCPU / 1 GB) and every deployed binary maps to a clean main commit.
-# scripts/release/stage.sh downloads these assets by commit SHA.
+# Builds the production binary for every commit on main, so the servers never
+# compile (1 vCPU / 1 GB) and every deployed binary maps to a clean main commit.
+# The files are attested (Sigstore, GitHub artifact attestations); stage.sh
+# refuses a build whose attestation is not from this workflow on refs/heads/main
+# at the same commit. scripts/release/stage.sh downloads these assets by commit SHA.
 
 on:
   push:
@@ -10,7 +12,9 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write       # publish the build-<sha> prerelease
+  id-token: write       # Sigstore signing certificate for the attestation
+  attestations: write   # store the attestation on GitHub as well
 
 concurrency:
   group: release-build-${{ github.sha }}
@@ -19,17 +23,26 @@ jobs:
   build:
     # Matches the CipherPay hosts (Ubuntu 24.04, glibc 2.39, OpenSSL 3).
     runs-on: ubuntu-24.04
+    if: github.ref == 'refs/heads/main'
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       - run: cargo test --locked
-      - run: cargo build --release --locked
+      - name: Build
+        env:
+          # Reported by /api/health as build.commit.
+          CIPHERPAY_BUILD_COMMIT: ${{ github.sha }}
+        run: cargo build --release --locked
       - name: Package
         run: |
           mkdir -p dist
           cp target/release/cipherpay dist/cipherpay-linux-x86_64
           git archive --format=tar.gz -o dist/source.tar.gz "$GITHUB_SHA"
-          cat > dist/build-info.json <<EOF
+          cat > dist/build-info.json <<JSON
           {
             "source_head": "$GITHUB_SHA",
             "ref": "$GITHUB_REF",
@@ -39,13 +52,24 @@ jobs:
             "run_url": "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID",
             "built_at": "$(date -u +%FT%TZ)"
           }
-          EOF
+          JSON
           (cd dist && sha256sum cipherpay-linux-x86_64 source.tar.gz build-info.json > SHA256SUMS)
+      - name: Attest build provenance
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/cipherpay-linux-x86_64
+            dist/source.tar.gz
+            dist/build-info.json
+            dist/SHA256SUMS
       - name: Publish build-<sha> release
         env:
           GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
         run: |
+          cp "$BUNDLE" dist/provenance.sigstore.json
           tag="build-$GITHUB_SHA"
           gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease \
             --title "Build ${GITHUB_SHA::7}" \
-            --notes "Production build of $GITHUB_SHA from main. Deploy with scripts/release/stage.sh $GITHUB_SHA."
+            --notes "Production build of $GITHUB_SHA from main, with a Sigstore provenance attestation (provenance.sigstore.json). Testnet deploys it automatically; mainnet after promote-mainnet.yml."

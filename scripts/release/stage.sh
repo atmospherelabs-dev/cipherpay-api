@@ -1,48 +1,76 @@
 #!/bin/bash
 # Stage a CI-built release on a CipherPay host without touching the running service.
 #
-#   sudo scripts/release/stage.sh <full-commit-sha>
+#   sudo cipherpay-stage [--instance NAME] <full-commit-sha>
 #
-# Refuses commits that are not on main, verifies the CI checksums, then migrates
-# a private copy of the live database and proves existing data is unchanged.
-# Activate afterwards with scripts/release/activate.sh <release-dir>.
+# Refuses commits that are not on main, verifies the build's GitHub artifact
+# attestation (release-build.yml on refs/heads/main at that commit) and the
+# checksums it covers, then migrates a private copy of the live database as the
+# service user and proves existing data is unchanged. Activate afterwards with
+# cipherpay-activate. Run only the installed copy (see install.sh): nothing from
+# the downloaded release is executed as root.
 set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck source=scripts/release/lib.sh
+source "$here/lib.sh"
+require_trusted_self
 
-repo=atmospherelabs-dev/cipherpay-api
-root=/opt/cipherpay-api
-sha=${1:?usage: stage.sh <full-commit-sha>}
-[[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "Pass the full 40-character commit SHA" >&2; exit 1; }
-test "$(id -u)" = 0
+instance=mainnet
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --instance) instance=${2:?--instance needs a name}; shift 2 ;;
+        --instance=*) instance=${1#*=}; shift ;;
+        -*) die "Unknown option $1" ;;
+        *) break ;;
+    esac
+done
+sha=${1:?usage: stage.sh [--instance NAME] <full-commit-sha>}
+[[ $sha =~ ^[0-9a-f]{40}$ ]] || die "Pass the full 40-character commit SHA"
+load_instance "$instance"
+[[ $(id -u) == 0 || ${CIPHERPAY_RELEASE_TESTING:-} == 1 ]] || die "Run as root"
 
 # Only commits reachable from main may ship: main must be identical to or ahead of $sha.
-status=$(curl -fsS "https://api.github.com/repos/$repo/compare/$sha...main" | jq -r .status)
+status=$(github_api "compare/$sha...main" | jq -r .status)
 case $status in
     identical|ahead) ;;
-    *) echo "Commit $sha is not on main (compare status: $status)" >&2; exit 1 ;;
+    *) die "Commit $sha is not on main (compare status: $status)" ;;
 esac
 
-release=$root/releases/$(date -u +%Y%m%d)-${sha:0:7}
-test ! -e "$release" || { echo "$release already exists" >&2; exit 1; }
-install -d -m 750 -o root -g cipherpay "$release"
+# Timestamped, so the same commit can be staged again (e.g. after a failed try).
+release=$RELEASES/$(date -u +%Y%m%dT%H%M%SZ)-${sha:0:7}
+[[ ! -e $release ]] || die "$release already exists"
+install -d -m 755 "$RELEASES"
+install -d -m 750 -o root -g "$SERVICE_GROUP" "$release"
+mark_failed() {
+    local code=$?
+    if (( code != 0 )); then touch "$release/stage-failed"; echo "Staging failed; see $release" >&2; fi
+}
+trap mark_failed EXIT
 cd "$release"
 
-base=https://github.com/$repo/releases/download/build-$sha
-for asset in cipherpay-linux-x86_64 source.tar.gz build-info.json SHA256SUMS; do
-    curl -fsSL -o "$asset" "$base/$asset"
+base=https://github.com/$REPO/releases/download/build-$sha
+for asset in cipherpay-linux-x86_64 source.tar.gz build-info.json SHA256SUMS provenance.sigstore.json; do
+    curl -fsSL --max-time 300 -o "$asset" "$base/$asset"
 done
+verify_attestation SHA256SUMS provenance.sigstore.json release-build.yml "$sha"
+verify_attestation cipherpay-linux-x86_64 provenance.sigstore.json release-build.yml "$sha"
 sha256sum --check --strict SHA256SUMS
-test "$(jq -r .source_head build-info.json)" = "$sha"
-test "$(jq -r .dirty build-info.json)" = false
+[[ $(jq -r .source_head build-info.json) == "$sha" ]] || die "build-info.json is for another commit"
+[[ $(jq -r .dirty build-info.json) == false ]] || die "build-info.json reports a dirty build"
 mv cipherpay-linux-x86_64 cipherpay
 chmod 755 cipherpay
-mkdir source && tar -xzf source.tar.gz -C source
+# Kept for reference only; nothing in it is executed.
+mkdir source && tar -xzf source.tar.gz -C source --no-same-owner --no-same-permissions
 
-python3 "$release/source/scripts/release/validate-database.py" "$release"
+validate_args=("$release" --database "$DATABASE_PATH" --user "$SERVICE_USER" --group "$SERVICE_GROUP")
+if [[ $REQUIRE_DATA_MIGRATIONS_APPLIED == true ]]; then validate_args+=(--require-data-migrations-applied); fi
+python3 -I "$here/validate-database.py" "${validate_args[@]}"
 
-jq -n --arg sha "$sha" --arg release "$release" \
+jq -n --arg sha "$sha" --arg release "$release" --arg instance "$INSTANCE" \
       --arg binary_sha256 "$(sha256sum cipherpay | cut -d' ' -f1)" \
       --arg run_url "$(jq -r .run_url build-info.json)" \
       --arg staged_at "$(date -u +%FT%TZ)" \
-      '{source_head: $sha, dirty: false, release_path: $release, binary_sha256: $binary_sha256,
+      '{source_head: $sha, dirty: false, instance: $instance, release_path: $release,
+        binary_sha256: $binary_sha256, attestation_verified: true,
         build_run: $run_url, staged_at: $staged_at}' > release-info.json
-echo "Staged $release. Activate with: scripts/release/activate.sh $release"
+echo "Staged $release. Activate with: cipherpay-activate --instance $INSTANCE $release"

@@ -1,0 +1,14 @@
+# Pull-based deploy for one CipherPay instance; see scripts/release/deploy-latest.sh.
+# Instance settings: /etc/cipherpay-release/%i.env
+[Unit]
+Description=Deploy the approved CipherPay API build to %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/cipherpay-release/deploy-latest.sh --instance %i
+TimeoutStartSec=30min
+# Staging downloads ~30 MB and copies the database; keep it off the API's CPU.
+Nice=10
+IOSchedulingClass=idle
