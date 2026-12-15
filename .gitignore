@@ -18,3 +18,4 @@ docs/REFERRAL-*
 !src/referrals.rs
 !src/referrals/
 !src/referrals/**
+__pycache__/

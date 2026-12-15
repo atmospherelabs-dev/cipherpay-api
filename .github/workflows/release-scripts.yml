@@ -1,0 +1,32 @@
+name: Release scripts
+
+on:
+  push:
+    paths: ['scripts/release/**', '.github/workflows/**']
+  pull_request:
+    paths: ['scripts/release/**', '.github/workflows/**']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Tools
+        # Usually preinstalled; a third-party apt mirror failing must not fail the check.
+        run: |
+          missing=()
+          for tool in shellcheck sqlite3 jq; do command -v "$tool" > /dev/null || missing+=("$tool"); done
+          if (( ${#missing[@]} )); then
+            sudo apt-get update -qq || true
+            sudo apt-get install -y -qq "${missing[@]}"
+          fi
+      - run: shellcheck -x scripts/release/*.sh scripts/release/tests/*.sh
+      - run: python3 -m py_compile scripts/release/validate-database.py
+      - run: scripts/release/tests/run.sh
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.7 -color
