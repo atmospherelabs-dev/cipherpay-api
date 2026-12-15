@@ -1574,12 +1574,12 @@ mod nu7_block_scan_tests {
     #[tokio::test]
     async fn block_scanner_crosses_nu7_activation_with_pending_invoice() {
         use orchard::keys::{FullViewingKey, SpendingKey};
-        use zcash_address::unified::{Encoding, Fvk, Ufvk};
+        use zcash_address::unified::{Encoding, Fvk, Revision, Ufvk, Uitem};
 
         let pool = crate::repair_tests::pool().await;
         crate::repair_tests::merchant(&pool, "m").await;
         let fvk = FullViewingKey::from(&SpendingKey::from_bytes([7u8; 32]).unwrap());
-        let ufvk = Ufvk::try_from_items(vec![Fvk::Orchard(fvk.to_bytes())])
+        let ufvk = Ufvk::try_from_items(Revision::R0, vec![Uitem::Data(Fvk::Orchard(fvk.to_bytes()))])
             .unwrap()
             .encode(&zcash_protocol::consensus::NetworkType::Test);
         sqlx::query("UPDATE merchants SET ufvk = ? WHERE id = 'm'")

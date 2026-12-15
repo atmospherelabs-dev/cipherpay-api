@@ -1,6 +1,6 @@
 use super::Invoice;
 use std::collections::HashMap;
-use zcash_address::unified::{Container, Encoding, Receiver};
+use zcash_address::unified::{Container, Encoding, Receiver, Revision, Uitem};
 
 /// Both the decrypting merchant and exact receiver are part of the payment identity.
 pub struct InvoiceIndex<'a> {
@@ -9,7 +9,7 @@ pub struct InvoiceIndex<'a> {
 }
 
 pub fn orchard_receiver(address: &str) -> Option<String> {
-    let (_, ua) = zcash_address::unified::Address::decode(address).ok()?;
+    let (_, _, ua) = zcash_address::unified::Address::decode(address).ok()?;
     ua.items().iter().find_map(|r| match r {
         Receiver::Orchard(raw) => Some(hex::encode(raw)),
         _ => None,
@@ -88,8 +88,11 @@ mod tests {
     #[test]
     fn legacy_requires_exact_memo_and_valid_receiver() {
         let raw = [7u8; 43];
-        let ua =
-            zcash_address::unified::Address::try_from_items(vec![Receiver::Orchard(raw)]).unwrap();
+        let ua = zcash_address::unified::Address::try_from_items(
+            Revision::R0,
+            vec![Uitem::Data(Receiver::Orchard(raw))],
+        )
+        .unwrap();
         let mut inv = invoice("a", None);
         inv.payment_address = ua.encode(&zcash_protocol::consensus::NetworkType::Main);
         let invoices = vec![inv];

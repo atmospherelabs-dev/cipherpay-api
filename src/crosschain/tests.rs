@@ -1,7 +1,7 @@
 use crate::timefmt::TimestampExt;
 use super::*;
 use crate::repair_tests::{invoice, merchant, pool};
-use zcash_address::unified::{Encoding, Fvk, Ufvk};
+use zcash_address::unified::{Encoding, Fvk, Revision, Ufvk, Uitem};
 
 fn asset() -> Asset {
     Asset {
@@ -18,9 +18,10 @@ async fn fixture() -> (SqlitePool, crate::invoices::Invoice) {
     merchant(&pool, "m").await;
     invoice(&pool, "i", "m").await;
     let sk = orchard::keys::SpendingKey::from_bytes([7; 32]).unwrap();
-    let key = Ufvk::try_from_items(vec![Fvk::Orchard(
-        orchard::keys::FullViewingKey::from(&sk).to_bytes(),
-    )])
+    let key = Ufvk::try_from_items(
+        Revision::R0,
+        vec![Uitem::Data(Fvk::Orchard(orchard::keys::FullViewingKey::from(&sk).to_bytes()))],
+    )
     .unwrap()
     .encode(&zcash_protocol::consensus::NetworkType::Main);
     let address = crate::addresses::derive_invoice_address(&key, 1).unwrap();
