@@ -113,9 +113,12 @@ parse_settings() {
     done < "$1"
 }
 
-# GitHub REST call without credentials (public repository; 60 requests/hour/IP).
+# GitHub REST call. Hosts call it without credentials (public repository;
+# 60 requests/hour/IP); CI passes its GITHUB_TOKEN for a higher limit.
 github_api() {
-    curl -fsS --max-time 30 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/$1"
+    local auth=()
+    if [[ -n ${GITHUB_TOKEN:-} ]]; then auth=(-H "Authorization: Bearer $GITHUB_TOKEN"); fi
+    curl -fsS --max-time 30 -H 'Accept: application/vnd.github+json' "${auth[@]}" "https://api.github.com/repos/$REPO/$1"
 }
 
 # Binary path of the unit's ExecStart.
