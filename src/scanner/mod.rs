@@ -1005,15 +1005,15 @@ async fn on_invoice_confirmed(
         return;
     }
 
-    let fee_rate = match crate::referrals::service_bps(pool, &invoice.id).await {
-        Ok(bps) => bps as f64 / 10000.0,
+    let bps = match crate::referrals::service_bps(pool, &invoice.id).await {
+        Ok(bps) => bps,
         Err(e) => { tracing::error!(error=%e,"Missing invoice fee policy"); return; }
     };
-
-    let fee_amount = invoice.price_zec * fee_rate;
-    if fee_amount < 0.00025 {
+    let Some(fee_zats) = invoices::direct_fee_zats(invoice.price_zatoshis, bps) else {
         return;
-    }
+    };
+    let fee_amount = invoices::zatoshis_to_zec(fee_zats);
+    let fee_rate = bps as f64 / 10_000.0;
 
     if let Err(e) = billing::ensure_billing_cycle(pool, &invoice.merchant_id, config).await {
         tracing::error!(error = %e, "Failed to ensure billing cycle");
