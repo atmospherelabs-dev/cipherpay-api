@@ -48,20 +48,31 @@ Request a small amount (0.1 TAZ is plenty for testing). Send it to your **buyer*
 
 ## Step 3: Configure CipherPay
 
-1. Start the server:
-   ```bash
-   cd cipherpay
-   RUST_LOG=cipherpay=debug cargo run
-   ```
+Use the hosted testnet API, or run your own copy.
 
-2. Open `http://127.0.0.1:3080` in your browser
+- **Hosted testnet:** `https://api.testnet.cipherpay.app`. It runs the CI
+  build of the latest `main` commit (deployed automatically, usually within
+  half an hour of a merge). `GET /api/health` shows the commit under
+  `build.commit`. Mainnet gets the same build only after it has run on
+  testnet (see `docs/RELEASING.md`).
+- **Local development:** for changing CipherPay itself, not for checking what
+  is deployed:
 
-3. **Register Merchant**:
+  ```bash
+  cd cipherpay
+  RUST_LOG=cipherpay=debug cargo run
+  ```
+
+  then open `http://127.0.0.1:3080`.
+
+1. Open the testnet dashboard, or your local server, in your browser.
+
+2. **Register Merchant**:
    - Paste your merchant wallet's **UFVK** (`uviewtest1...`)
    - Paste your merchant wallet's **Unified Address** (`utest1...`)
    - Click REGISTER MERCHANT
 
-4. **Create Invoice**:
+3. **Create Invoice**:
    - Select a product or use Custom Amount (use something tiny like €0.50)
    - Click CREATE INVOICE
 

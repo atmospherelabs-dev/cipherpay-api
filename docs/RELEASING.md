@@ -27,6 +27,10 @@ binary built from a working tree. Every deployed release records its commit in
    lags `main` for more than 24 h, mainnet is stale, a scanner is behind, or
    a real testnet merchant registration fails.
 
+One-time host and GitHub setup (testnet migration to a non-root service,
+helpers, timers, the `mainnet` Environment) is in
+[TESTNET_HOST.md](TESTNET_HOST.md).
+
 ## Host tools
 
 The release helpers are installed root-owned by `scripts/release/install.sh`

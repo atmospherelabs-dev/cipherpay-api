@@ -1,0 +1,34 @@
+name: Deploy monitor
+
+# Fails (GitHub notifies) when testnet lags main for more than a day, mainnet
+# is stale, a scanner is behind, a build is unknown, or a real testnet merchant
+# registration fails. See scripts/release/monitor.sh.
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-monitor
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Check deployments
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          scripts/release/monitor.sh | tee monitor.log
+      - name: Summary
+        if: always()
+        run: |
+          { echo '```'; cat monitor.log 2>/dev/null || echo "no output"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
