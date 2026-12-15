@@ -22,14 +22,15 @@ die() {
 # came out of a downloaded release tree. Root must only run reviewed helpers
 # installed by install.sh.
 require_trusted_self() {
-    local dir
-    dir=$(cd "$(dirname "${BASH_SOURCE[1]}")" && pwd -P)
+    local script dir
+    script=$(readlink -f "${BASH_SOURCE[1]}")
+    dir=$(dirname "$script")
     if [[ ${CIPHERPAY_RELEASE_TESTING:-} == 1 ]]; then return 0; fi
     case $dir in
         */releases/*) die "Refusing to run release tooling from a release tree ($dir); use the installed helpers in /usr/local/lib/cipherpay-release" ;;
     esac
-    check_root_owned "${BASH_SOURCE[1]}"
-    check_root_owned "${BASH_SOURCE[0]}"
+    check_root_owned "$script"
+    check_root_owned "$(readlink -f "${BASH_SOURCE[0]}")"
     local path=$dir
     while :; do
         check_root_owned "$path"

@@ -149,6 +149,14 @@ fake_release "$work/r6" 'env > "$(dirname "$db")/env.txt"'
 expect "candidate runs" 0 validate "$work/r6" --database "$work/live.db"
 ! grep -q CIPHERPAY_RELEASE_CONFIG_DIR "$work/r6/validation/env.txt" && pass "candidate gets a minimal environment" || fail "environment leaked"
 
+# --- installed layout -----------------------------------------------------
+# /usr/local/sbin/cipherpay-* are symlinks; the scripts must find lib.sh next
+# to their real path.
+mkdir -p "$work/sbin"
+ln -s "$release_dir/status.sh" "$work/sbin/cipherpay-status"
+symlinked_status() { (source "$work/sbin/cipherpay-status"; load_instance mainnet; assess_drift '{"status":"identical"}'); }
+expect "symlinked command finds lib.sh" 0 symlinked_status
+
 # --- trust checks ----------------------------------------------------------
 untrusted() { (unset CIPHERPAY_RELEASE_TESTING; source ./lib.sh; check_root_owned "$work/live.db"); }
 if [[ $(id -u) != 0 ]]; then expect "files not owned by root are untrusted" 1 untrusted; fi

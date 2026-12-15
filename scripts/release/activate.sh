@@ -4,7 +4,8 @@
 #
 #   sudo cipherpay-activate [--instance NAME] <release-dir>
 set -euo pipefail
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+# Resolve symlinks: /usr/local/sbin/cipherpay-* point at the installed scripts.
+here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # shellcheck source=scripts/release/lib.sh
 source "$here/lib.sh"
 require_trusted_self
