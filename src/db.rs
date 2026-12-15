@@ -18,6 +18,64 @@ pub use scanner_state::{get_scanner_state, set_scanner_state};
 use schema_tracking::ensure_migration_tracking_table;
 pub use schema_tracking::run_tracked_migration;
 
+/// Data migrations that run at every startup when ENCRYPTION_KEY is set, in
+/// order. Each is recorded in `schema_migrations` once applied.
+pub const TRACKED_DATA_MIGRATIONS: [&str; 6] = [
+    "data_encrypt_ufvks_v2026_04_07",
+    "data_ufvk_to_uivk_v2026_04_07",
+    "data_encrypt_webhook_secrets_v2026_04_07",
+    "data_encrypt_recovery_emails_v2026_04_07",
+    "data_blind_index_to_hmac_v2026_04_07",
+    "data_blind_index_fix_key_decode_v2026_06_12",
+];
+
+/// Run the startup data migrations. Without ENCRYPTION_KEY (testnet) the
+/// legacy migrations run untracked, as before.
+pub async fn run_startup_data_migrations(pool: &SqlitePool, encryption_key: &str) -> anyhow::Result<()> {
+    if encryption_key.is_empty() {
+        tracing::info!("ENCRYPTION_KEY not set; running legacy data migrations without tracking");
+        migrate_encrypt_ufvks(pool, encryption_key).await?;
+        migrate_ufvk_to_uivk(pool, encryption_key).await?;
+        migrate_encrypt_webhook_secrets(pool, encryption_key).await?;
+        migrate_encrypt_recovery_emails(pool, encryption_key).await?;
+        migrate_blind_index_to_hmac(pool, encryption_key).await?;
+        return Ok(());
+    }
+    for name in TRACKED_DATA_MIGRATIONS {
+        run_tracked_migration(pool, name, || run_data_migration(pool, name, encryption_key)).await?;
+    }
+    Ok(())
+}
+
+async fn run_data_migration(pool: &SqlitePool, name: &str, encryption_key: &str) -> anyhow::Result<()> {
+    match name {
+        "data_encrypt_ufvks_v2026_04_07" => migrate_encrypt_ufvks(pool, encryption_key).await,
+        "data_ufvk_to_uivk_v2026_04_07" => migrate_ufvk_to_uivk(pool, encryption_key).await,
+        "data_encrypt_webhook_secrets_v2026_04_07" => {
+            migrate_encrypt_webhook_secrets(pool, encryption_key).await
+        }
+        "data_encrypt_recovery_emails_v2026_04_07" => {
+            migrate_encrypt_recovery_emails(pool, encryption_key).await
+        }
+        "data_blind_index_to_hmac_v2026_04_07" | "data_blind_index_fix_key_decode_v2026_06_12" => {
+            migrate_blind_index_to_hmac(pool, encryption_key).await
+        }
+        other => anyhow::bail!("Unknown data migration {other}"),
+    }
+}
+
+/// Tracked data migrations not yet recorded as applied in this database.
+pub async fn pending_data_migrations(pool: &SqlitePool) -> anyhow::Result<Vec<&'static str>> {
+    let applied: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM schema_migrations WHERE status = 'applied'")
+            .fetch_all(pool)
+            .await?;
+    Ok(TRACKED_DATA_MIGRATIONS
+        .into_iter()
+        .filter(|name| !applied.iter().any(|a| a == name))
+        .collect())
+}
+
 pub async fn create_pool(database_url: &str) -> anyhow::Result<SqlitePool> {
     let options = SqliteConnectOptions::from_str(database_url)?
         .create_if_missing(true)
@@ -445,5 +503,29 @@ mod payment_email_preference_tests {
                 .await
                 .unwrap();
         assert_eq!(status, "failed");
+    }
+}
+
+#[cfg(test)]
+mod data_migration_tracking_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn check_reports_pending_data_migrations_until_startup_runs_them() {
+        let path = std::env::temp_dir().join(format!("cipherpay-pending-{}.db", uuid::Uuid::new_v4()));
+        let url = format!("sqlite:{}", path.display());
+        let pool = create_pool(&url).await.unwrap();
+        assert_eq!(pending_data_migrations(&pool).await.unwrap(), TRACKED_DATA_MIGRATIONS.to_vec());
+
+        // Without a key the legacy path runs untracked and leaves them pending.
+        run_startup_data_migrations(&pool, "").await.unwrap();
+        assert_eq!(pending_data_migrations(&pool).await.unwrap().len(), TRACKED_DATA_MIGRATIONS.len());
+
+        run_startup_data_migrations(&pool, &"11".repeat(32)).await.unwrap();
+        assert!(pending_data_migrations(&pool).await.unwrap().is_empty());
+        pool.close().await;
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }

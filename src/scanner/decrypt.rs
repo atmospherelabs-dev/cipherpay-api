@@ -380,6 +380,33 @@ mod tests {
         assert_eq!(memo_bytes_to_text(&memo), None);
     }
 
+    /// Testnet UFVK the scheduled registration smoke test posts to
+    /// `POST /api/merchants`. It is the Orchard viewing key of a published,
+    /// throwaway spending key (SHA-256 of a fixed label, next valid counter), so
+    /// it holds no funds and anyone can regenerate it.
+    #[test]
+    fn registration_smoke_fixture_is_a_valid_testnet_ufvk() {
+        use sha2::{Digest, Sha256};
+        let sk = (0u32..)
+            .find_map(|counter| {
+                let seed: [u8; 32] = Sha256::new()
+                    .chain_update(b"cipherpay testnet registration smoke test")
+                    .chain_update(counter.to_le_bytes())
+                    .finalize()
+                    .into();
+                Option::<orchard::keys::SpendingKey>::from(orchard::keys::SpendingKey::from_bytes(seed))
+            })
+            .unwrap();
+        let fvk = FullViewingKey::from(&sk);
+        let ufvk = Ufvk::try_from_items(Revision::R0, vec![Uitem::Data(Fvk::Orchard(fvk.to_bytes()))])
+            .unwrap()
+            .encode(&NetworkType::Test);
+        let fixture: &str = include_str!("../../tests/fixtures/testnet-registration-ufvk.txt").trim();
+        assert_eq!(fixture, ufvk.as_str(), "regenerate tests/fixtures/testnet-registration-ufvk.txt");
+        assert!(derive_uivk_from_ufvk(fixture).unwrap().starts_with("uivktest"));
+        assert!(crate::validation::validate_viewing_key_network("ufvk", fixture, true).is_ok());
+    }
+
     #[test]
     fn test_try_decrypt_stub_returns_none() {
         let result = try_decrypt_memo("deadbeef", "uviewtest1dummy").unwrap();
