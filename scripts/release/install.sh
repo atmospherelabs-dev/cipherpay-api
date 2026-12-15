@@ -15,7 +15,10 @@ case $src in */releases/*) echo "Refusing to install from a release tree ($src)"
 for tool in gh jq curl sqlite3 python3 setpriv flock sha256sum; do
     command -v "$tool" > /dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
-gh attestation verify --help 2>/dev/null | grep -q -- '--source-digest' \
+# Read the help text first: `| grep -q` would exit early, gh would get SIGPIPE
+# and pipefail would report a current gh as too old.
+gh_help=$(gh attestation verify --help 2>&1 || true)
+[[ $gh_help == *--source-digest* ]] \
     || { echo "gh is too old for attestation checks; install a current gh from cli.github.com" >&2; exit 1; }
 
 install -d -o root -g root -m 755 "$dest" /etc/cipherpay-release
