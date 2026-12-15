@@ -543,6 +543,98 @@ mod tests {
     }
 
     #[test]
+    fn nu8_decrypts_both_pools_for_the_expected_invoice_receiver() {
+        use orchard::{
+            bundle::Authorized,
+            note::{ExtractedNoteCommitment, NoteVersion, RandomSeed, Rho},
+            note_encryption::OrchardNoteEncryption,
+            value::NoteValue,
+            Action, Bundle, Note,
+        };
+        use zcash_note_encryption::Domain;
+        use zcash_primitives::transaction::TransactionData;
+        use zcash_protocol::value::ZatBalance;
+
+        // Only the scanner reads this fixture. Replacing the first output of each
+        // bundle invalidates the original proofs and signatures by design.
+        let prior = parse_transaction(&hex::decode(NU7_FIXTURES[4].1.trim()).unwrap()).unwrap();
+        let ufvk = test_ufvk();
+        let uivk = derive_uivk_from_ufvk(&ufvk).unwrap();
+        let recipient = parse_orchard_ivk(&uivk).unwrap().address_at(7u32);
+        let with_note = |bundle: &Bundle<Authorized, ZatBalance>, version, amount| {
+            let mut actions = bundle.actions().clone();
+            let action = &actions.head;
+            let rho = Rho::from_bytes(&action.nullifier().to_bytes()).unwrap();
+            let seed = RandomSeed::from_bytes([17; 32], &rho).unwrap();
+            let note = Note::from_parts(recipient, NoteValue::from_raw(amount), rho, seed, version)
+                .unwrap();
+            let mut memo = [0; 512];
+            memo[..7].copy_from_slice(b"CP-TEST");
+            // Encryption uses the note's own version for the plaintext lead byte.
+            let encryptor = OrchardNoteEncryption::new(None, note, memo);
+            let mut encrypted = action.encrypted_note().clone();
+            encrypted.epk_bytes = OrchardDomain::epk_bytes(encryptor.epk()).0;
+            encrypted.enc_ciphertext = encryptor.encrypt_note_plaintext();
+            actions.head = Action::from_parts(
+                *action.nullifier(),
+                action.rk().clone(),
+                ExtractedNoteCommitment::from(note.commitment()),
+                encrypted,
+                action.cv_net().clone(),
+                action.authorization().clone(),
+            )
+            .unwrap();
+            Bundle::try_from_parts(
+                actions,
+                *bundle.flags(),
+                *bundle.value_balance(),
+                *bundle.anchor(),
+                bundle.authorization().clone(),
+                bundle.bundle_version(),
+            )
+            .unwrap()
+        };
+        let tx = TransactionData::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            4_726_020u32.into(),
+            None,
+            None,
+            Some(with_note(
+                prior.orchard_bundle().unwrap(),
+                NoteVersion::V2,
+                1_234_567,
+            )),
+            Some(with_note(
+                prior.ironwood_bundle().unwrap(),
+                NoteVersion::V3,
+                765_433,
+            )),
+            Default::default(),
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        let mut bytes = vec![];
+        tx.write(&mut bytes).unwrap();
+        let raw = hex::encode(bytes);
+        let keys = prepare_keys(&uivk).unwrap();
+        for outputs in [
+            try_decrypt_with_keys(&raw, &keys).unwrap(),
+            try_decrypt_all_outputs_ivk(&raw, &uivk).unwrap(),
+            try_decrypt_all_outputs(&raw, &ufvk).unwrap(),
+        ] {
+            assert_eq!(outputs.len(), 2);
+            assert_eq!(outputs[0].amount_zatoshis, 1_234_567);
+            assert_eq!(outputs[1].amount_zatoshis, 765_433);
+            for output in outputs {
+                assert_eq!(output.memo, "CP-TEST");
+                assert_eq!(output.recipient_raw, recipient.to_raw_address_bytes());
+            }
+        }
+    }
+
+    #[test]
     fn unknown_branch_id_is_an_error_not_an_empty_result() {
         let (_, raw_hex, _, _) = NU7_FIXTURES[3];
         let mut bytes = hex::decode(raw_hex.trim()).unwrap();
