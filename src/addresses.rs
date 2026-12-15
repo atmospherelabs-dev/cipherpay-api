@@ -1,5 +1,5 @@
 use anyhow::Result;
-use zcash_address::unified::{Encoding, Receiver};
+use zcash_address::unified::{Encoding, Receiver, Revision, Uitem};
 
 pub struct DerivedAddress {
     pub ua_string: String,
@@ -15,8 +15,11 @@ pub fn derive_invoice_address(key_str: &str, index: u32) -> Result<DerivedAddres
     let raw = addr.to_raw_address_bytes();
     let orchard_receiver_hex = hex::encode(raw);
 
-    let ua = zcash_address::unified::Address::try_from_items(vec![Receiver::Orchard(raw)])
-        .map_err(|e| anyhow::anyhow!("UA construction failed: {:?}", e))?;
+    let ua = zcash_address::unified::Address::try_from_items(
+        Revision::R0,
+        vec![Uitem::Data(Receiver::Orchard(raw))],
+    )
+    .map_err(|e| anyhow::anyhow!("UA construction failed: {:?}", e))?;
 
     let ua_string = ua.encode(&network);
 
@@ -41,9 +44,12 @@ mod tests {
         use zcash_address::unified::{Fvk, Ufvk};
         let sk = SpendingKey::from_bytes([7u8; 32]).unwrap();
         let fvk = FullViewingKey::from(&sk);
-        let test_key = Ufvk::try_from_items(vec![Fvk::Orchard(fvk.to_bytes())])
-            .unwrap()
-            .encode(&zcash_protocol::consensus::NetworkType::Main);
+        let test_key = Ufvk::try_from_items(
+            Revision::R0,
+            vec![Uitem::Data(Fvk::Orchard(fvk.to_bytes()))],
+        )
+        .unwrap()
+        .encode(&zcash_protocol::consensus::NetworkType::Main);
 
         let addr0 = derive_invoice_address(&test_key, 0).unwrap();
         let addr1 = derive_invoice_address(&test_key, 1).unwrap();
@@ -92,9 +98,12 @@ mod tests {
 
         let fvk = FullViewingKey::from(&SpendingKey::from_bytes([7u8; 32]).unwrap());
         for (network, expected_uivk, uas) in cases {
-            let ufvk = Ufvk::try_from_items(vec![Fvk::Orchard(fvk.to_bytes())])
-                .unwrap()
-                .encode(&network);
+            let ufvk = Ufvk::try_from_items(
+                Revision::R0,
+                vec![Uitem::Data(Fvk::Orchard(fvk.to_bytes()))],
+            )
+            .unwrap()
+            .encode(&network);
             let uivk = crate::scanner::decrypt::derive_uivk_from_ufvk(&ufvk).unwrap();
             assert_eq!(uivk, expected_uivk, "{network:?} UIVK");
             for ((index, receiver), ua) in RECEIVERS.iter().zip(uas) {

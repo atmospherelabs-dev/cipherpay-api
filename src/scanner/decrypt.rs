@@ -5,7 +5,7 @@ use orchard::{
     keys::{FullViewingKey, IncomingViewingKey, PreparedIncomingViewingKey, Scope},
     note_encryption::{IronwoodDomain, OrchardDomain},
 };
-use zcash_address::unified::{Container, Encoding, Fvk, Ivk, Ufvk, Uivk};
+use zcash_address::unified::{Container, Encoding, Fvk, Ivk, Revision, Ufvk, Uitem, Uivk};
 use zcash_note_encryption::try_note_decryption;
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::{BranchId, NetworkType};
@@ -54,7 +54,7 @@ pub fn parse_orchard_ivk(key_str: &str) -> Result<IncomingViewingKey> {
 /// Used for address derivation where we need the network for UA encoding.
 pub fn parse_key_with_network(key_str: &str) -> Result<(NetworkType, IncomingViewingKey)> {
     if key_str.starts_with("uivk") || key_str.starts_with("uivktest") {
-        let (network, uivk) =
+        let (network, _, uivk) =
             Uivk::decode(key_str).map_err(|e| anyhow::anyhow!("UIVK decode failed: {:?}", e))?;
         let ivk_bytes = uivk
             .items()
@@ -69,7 +69,7 @@ pub fn parse_key_with_network(key_str: &str) -> Result<(NetworkType, IncomingVie
             .ok_or_else(|| anyhow::anyhow!("Failed to parse Orchard IVK from bytes"))?;
         Ok((network, ivk))
     } else {
-        let (network, _) =
+        let (network, _, _) =
             Ufvk::decode(key_str).map_err(|e| anyhow::anyhow!("UFVK decode failed: {:?}", e))?;
         let fvk = parse_orchard_fvk(key_str)?;
         Ok((network, fvk.to_ivk(Scope::External)))
@@ -78,7 +78,7 @@ pub fn parse_key_with_network(key_str: &str) -> Result<(NetworkType, IncomingVie
 
 /// Parse an Orchard IVK directly from a UIVK string.
 fn parse_ivk_from_uivk(uivk_str: &str) -> Result<IncomingViewingKey> {
-    let (_network, uivk) =
+    let (_network, _, uivk) =
         Uivk::decode(uivk_str).map_err(|e| anyhow::anyhow!("UIVK decode failed: {:?}", e))?;
 
     let ivk_bytes = uivk
@@ -98,14 +98,14 @@ fn parse_ivk_from_uivk(uivk_str: &str) -> Result<IncomingViewingKey> {
 /// Derive a UIVK string from a UFVK string. Extracts the External IVK
 /// and encodes it as a proper UIVK (ZIP 316).
 pub fn derive_uivk_from_ufvk(ufvk_str: &str) -> Result<String> {
-    let (network, _) =
+    let (network, _, _) =
         Ufvk::decode(ufvk_str).map_err(|e| anyhow::anyhow!("UFVK decode failed: {:?}", e))?;
 
     let fvk = parse_orchard_fvk(ufvk_str)?;
     let ivk = fvk.to_ivk(Scope::External);
     let ivk_bytes = ivk.to_bytes();
 
-    let uivk = Uivk::try_from_items(vec![Ivk::Orchard(ivk_bytes)])
+    let uivk = Uivk::try_from_items(Revision::R0, vec![Uitem::Data(Ivk::Orchard(ivk_bytes))])
         .map_err(|e| anyhow::anyhow!("UIVK construction failed: {:?}", e))?;
 
     Ok(uivk.encode(&network))
@@ -121,8 +121,8 @@ pub fn validate_raw_transaction(raw_hex: &str) -> Result<()> {
 
 /// Parse a raw transaction.
 ///
-/// v5 and v6 transactions carry their consensus branch ID in the header (NU6.3 =
-/// `0x37A5165B`, NU7 = `0x77190AD9`) and the parser validates that header value; the
+/// Transactions from v5 through v7 carry their own consensus branch ID.
+/// The library validates it, including NU8 (0x42e13092). The branch
 /// argument below is used only for legacy v4 transactions, which NU7 no longer
 /// accepts. A parse failure is returned as an error, never as "no outputs", so a
 /// future network upgrade the parser does not know is visible instead of silently
@@ -142,7 +142,7 @@ pub fn try_decrypt_with_keys(raw_hex: &str, keys: &CachedKeys) -> Result<Vec<Dec
 
     let mut outputs = Vec::new();
 
-    // Decrypt Orchard bundle (v5 and v6 transactions)
+    // Decrypt Orchard bundle (v5 and later)
     if let Some(bundle) = tx.orchard_bundle() {
         for action in bundle.actions().iter() {
             let domain = OrchardDomain::for_action(action);
@@ -153,7 +153,7 @@ pub fn try_decrypt_with_keys(raw_hex: &str, keys: &CachedKeys) -> Result<Vec<Dec
         }
     }
 
-    // Decrypt Ironwood bundle (v6 transactions only)
+    // Decrypt Ironwood bundle (v6 and later)
     if let Some(bundle) = tx.ironwood_bundle() {
         for action in bundle.actions().iter() {
             let domain = IronwoodDomain::for_action(action);
@@ -169,7 +169,7 @@ pub fn try_decrypt_with_keys(raw_hex: &str, keys: &CachedKeys) -> Result<Vec<Dec
 
 /// Parse a UFVK string and extract the Orchard FullViewingKey.
 pub(crate) fn parse_orchard_fvk(ufvk_str: &str) -> Result<FullViewingKey> {
-    let (_network, ufvk) =
+    let (_network, _, ufvk) =
         Ufvk::decode(ufvk_str).map_err(|e| anyhow::anyhow!("UFVK decode failed: {:?}", e))?;
 
     let orchard_fvk_bytes = ufvk
@@ -425,9 +425,12 @@ mod tests {
     fn test_ufvk() -> String {
         let sk = orchard::keys::SpendingKey::from_bytes([7u8; 32]).unwrap();
         let fvk = FullViewingKey::from(&sk);
-        Ufvk::try_from_items(vec![Fvk::Orchard(fvk.to_bytes())])
-            .unwrap()
-            .encode(&NetworkType::Test)
+        Ufvk::try_from_items(
+            Revision::R0,
+            vec![Uitem::Data(Fvk::Orchard(fvk.to_bytes()))],
+        )
+        .unwrap()
+        .encode(&NetworkType::Test)
     }
 
     #[test]
@@ -482,6 +485,152 @@ mod tests {
                 try_decrypt_all_outputs(raw_hex, &ufvk).unwrap().is_empty(),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn nu8_activation_and_v7_shielded_bundles() {
+        use zcash_primitives::transaction::{TransactionData, TxVersion};
+        use zcash_protocol::consensus::{Network, NetworkUpgrade, Parameters};
+
+        for (network, height) in [
+            (Network::MainNetwork, 3_685_000u32),
+            (Network::TestNetwork, 4_726_000),
+        ] {
+            assert_eq!(
+                network.activation_height(NetworkUpgrade::Nu8),
+                Some(height.into())
+            );
+            assert_eq!(
+                BranchId::for_height(&network, (height - 1).into()),
+                BranchId::Nu7
+            );
+            assert_eq!(BranchId::for_height(&network, height.into()), BranchId::Nu8);
+        }
+        // Rewrap real encrypted actions in a synthetic v7 envelope. This exercises
+        // decoding and trial decryption only, not consensus or proof verification.
+        let prior = parse_transaction(&hex::decode(NU7_FIXTURES[4].1.trim()).unwrap()).unwrap();
+        let data = TransactionData::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            4_726_020u32.into(),
+            None,
+            None,
+            prior.orchard_bundle().cloned(),
+            prior.ironwood_bundle().cloned(),
+            Default::default(),
+        )
+        .unwrap();
+        let tx = data.freeze().unwrap();
+        let mut bytes = vec![];
+        tx.write(&mut bytes).unwrap();
+        assert_eq!(&bytes[8..12], &0x42e1_3092u32.to_le_bytes());
+        let parsed = parse_transaction(&bytes).unwrap();
+        assert_eq!(parsed.version(), TxVersion::V7);
+        assert_eq!(parsed.consensus_branch_id(), BranchId::Nu8);
+        assert_eq!(parsed.txid(), tx.txid());
+        assert_eq!(parsed.orchard_bundle().unwrap().actions().len(), 7);
+        assert_eq!(parsed.ironwood_bundle().unwrap().actions().len(), 2);
+
+        let raw = hex::encode(&bytes);
+        validate_raw_transaction(&raw).unwrap();
+        let ufvk = test_ufvk();
+        let keys = prepare_keys(&ufvk).unwrap();
+        assert!(try_decrypt_with_keys(&raw, &keys).unwrap().is_empty());
+        assert!(try_decrypt_all_outputs_ivk(&raw, &ufvk).unwrap().is_empty());
+        assert!(try_decrypt_all_outputs(&raw, &ufvk).unwrap().is_empty());
+        assert!(validate_raw_transaction(&raw[..raw.len() - 2]).is_err());
+    }
+
+    #[test]
+    fn nu8_decrypts_both_pools_for_the_expected_invoice_receiver() {
+        use orchard::{
+            bundle::Authorized,
+            note::{ExtractedNoteCommitment, NoteVersion, RandomSeed, Rho},
+            note_encryption::OrchardNoteEncryption,
+            value::NoteValue,
+            Action, Bundle, Note,
+        };
+        use zcash_note_encryption::Domain;
+        use zcash_primitives::transaction::TransactionData;
+        use zcash_protocol::value::ZatBalance;
+
+        // Only the scanner reads this fixture. Replacing the first output of each
+        // bundle invalidates the original proofs and signatures by design.
+        let prior = parse_transaction(&hex::decode(NU7_FIXTURES[4].1.trim()).unwrap()).unwrap();
+        let ufvk = test_ufvk();
+        let uivk = derive_uivk_from_ufvk(&ufvk).unwrap();
+        let recipient = parse_orchard_ivk(&uivk).unwrap().address_at(7u32);
+        let with_note = |bundle: &Bundle<Authorized, ZatBalance>, version, amount| {
+            let mut actions = bundle.actions().clone();
+            let action = &actions.head;
+            let rho = Rho::from_bytes(&action.nullifier().to_bytes()).unwrap();
+            let seed = RandomSeed::from_bytes([17; 32], &rho).unwrap();
+            let note = Note::from_parts(recipient, NoteValue::from_raw(amount), rho, seed, version)
+                .unwrap();
+            let mut memo = [0; 512];
+            memo[..7].copy_from_slice(b"CP-TEST");
+            // Encryption uses the note's own version for the plaintext lead byte.
+            let encryptor = OrchardNoteEncryption::new(None, note, memo);
+            let mut encrypted = action.encrypted_note().clone();
+            encrypted.epk_bytes = OrchardDomain::epk_bytes(encryptor.epk()).0;
+            encrypted.enc_ciphertext = encryptor.encrypt_note_plaintext();
+            actions.head = Action::from_parts(
+                *action.nullifier(),
+                action.rk().clone(),
+                ExtractedNoteCommitment::from(note.commitment()),
+                encrypted,
+                action.cv_net().clone(),
+                action.authorization().clone(),
+            )
+            .unwrap();
+            Bundle::try_from_parts(
+                actions,
+                *bundle.flags(),
+                *bundle.value_balance(),
+                *bundle.anchor(),
+                bundle.authorization().clone(),
+                bundle.bundle_version(),
+            )
+            .unwrap()
+        };
+        let tx = TransactionData::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            4_726_020u32.into(),
+            None,
+            None,
+            Some(with_note(
+                prior.orchard_bundle().unwrap(),
+                NoteVersion::V2,
+                1_234_567,
+            )),
+            Some(with_note(
+                prior.ironwood_bundle().unwrap(),
+                NoteVersion::V3,
+                765_433,
+            )),
+            Default::default(),
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        let mut bytes = vec![];
+        tx.write(&mut bytes).unwrap();
+        let raw = hex::encode(bytes);
+        let keys = prepare_keys(&uivk).unwrap();
+        for outputs in [
+            try_decrypt_with_keys(&raw, &keys).unwrap(),
+            try_decrypt_all_outputs_ivk(&raw, &uivk).unwrap(),
+            try_decrypt_all_outputs(&raw, &ufvk).unwrap(),
+        ] {
+            assert_eq!(outputs.len(), 2);
+            assert_eq!(outputs[0].amount_zatoshis, 1_234_567);
+            assert_eq!(outputs[1].amount_zatoshis, 765_433);
+            for output in outputs {
+                assert_eq!(output.memo, "CP-TEST");
+                assert_eq!(output.recipient_raw, recipient.to_raw_address_bytes());
+            }
         }
     }
 
