@@ -6,12 +6,12 @@ pub mod pricing;
 mod queries;
 mod types;
 
-use base64::Engine;
 use crate::timefmt::Duration;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use amounts::MIN_FEE_ZEC;
+mod direct_fee;
+pub(crate) use direct_fee::direct_fee_zats;
 
 pub use amounts::{zatoshis_to_zec, zec_to_zatoshis};
 pub use queries::{get_invoice, get_invoice_by_memo, get_invoice_status, get_pending_invoices};
@@ -64,32 +64,10 @@ pub async fn create_invoice(
     let derived = crate::addresses::derive_invoice_address(merchant_ufvk, div_index)?;
     let payment_address = &derived.ua_string;
 
-    let memo_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(memo_code.as_bytes());
-
-    let zcash_uri = if let Some(fc) = fee_config {
-        let fee_amount = price_zec * fc.fee_rate;
-        if fee_amount >= MIN_FEE_ZEC {
-            let fee_memo = format!("FEE-{}", id);
-            let fee_memo_b64 =
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(fee_memo.as_bytes());
-            format!(
-                "zcash:?address={}&amount={:.8}&memo={}&address.1={}&amount.1={:.8}&memo.1={}",
-                payment_address, price_zec, memo_b64, fc.fee_address, fee_amount, fee_memo_b64
-            )
-        } else {
-            format!(
-                "zcash:{}?amount={:.8}&memo={}",
-                payment_address, price_zec, memo_b64
-            )
-        }
-    } else {
-        format!(
-            "zcash:{}?amount={:.8}&memo={}",
-            payment_address, price_zec, memo_b64
-        )
-    };
-
     let price_zatoshis = zec_to_zatoshis(price_zec)?;
+    // The trigger snapshots fees at insert. Keep the invoice private to this
+    // transaction until its URI has been built from that same policy.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
     if let Some(price_id) = req.price_id.as_deref() {
         // Atomic capacity guard: prevent sold-out race windows for capped tiers.
@@ -133,7 +111,7 @@ pub async fn create_invoice(
         .bind(amount)
         .bind(price_id)
         .bind(payment_address)
-        .bind(&zcash_uri)
+        .bind("")
         .bind(&req.refund_address)
         .bind(&expires_at)
         .bind(&created_at)
@@ -142,7 +120,7 @@ pub async fn create_invoice(
         .bind(price_zatoshis)
         .bind(price_id)
         .bind(price_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
 
         if result.rows_affected() == 0 {
@@ -172,16 +150,27 @@ pub async fn create_invoice(
         .bind(amount)
         .bind(&req.price_id)
         .bind(payment_address)
-        .bind(&zcash_uri)
+        .bind("")
         .bind(&req.refund_address)
         .bind(&expires_at)
         .bind(&created_at)
         .bind(div_index as i64)
         .bind(&derived.orchard_receiver_hex)
         .bind(price_zatoshis)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     }
+
+    let bps = direct_fee::snapshot(&mut tx, &id, fee_config).await?;
+    let zcash_uri = direct_fee::payment_uri(
+        payment_address, &memo_code, &id, price_zatoshis, fee_config, bps,
+    );
+    sqlx::query("UPDATE invoices SET zcash_uri=? WHERE id=?")
+        .bind(&zcash_uri)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
 
     tracing::info!(
         invoice_id = %id,
@@ -437,7 +426,7 @@ pub async fn create_draft_invoice(
     let derived = crate::addresses::derive_invoice_address(merchant_ufvk, div_index)?;
     let payment_address = &derived.ua_string;
 
-    let _ = fee_config; // fee will be applied at finalization when ZEC amount is known
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
     sqlx::query(
         "INSERT INTO invoices (id, merchant_id, memo_code, product_name,
@@ -461,8 +450,10 @@ pub async fn create_draft_invoice(
     .bind(&created_at)
     .bind(div_index as i64)
     .bind(&derived.orchard_receiver_hex)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    direct_fee::snapshot(&mut tx, &id, fee_config).await?;
+    tx.commit().await?;
 
     tracing::info!(
         invoice_id = %id,
@@ -548,36 +539,14 @@ pub async fn finalize_invoice(
     let expires_at = (crate::timefmt::now() + Duration::minutes(15))
         .format_z();
 
-    let memo_b64 =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(invoice.memo_code.as_bytes());
-
-    let zcash_uri = if let Some(fc) = fee_config {
-        let fee_amount = price_zec * fc.fee_rate;
-        if fee_amount >= MIN_FEE_ZEC {
-            let fee_memo = format!("FEE-{}", invoice.id);
-            let fee_memo_b64 =
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(fee_memo.as_bytes());
-            format!(
-                "zcash:?address={}&amount={:.8}&memo={}&address.1={}&amount.1={:.8}&memo.1={}",
-                invoice.payment_address,
-                price_zec,
-                memo_b64,
-                fc.fee_address,
-                fee_amount,
-                fee_memo_b64
-            )
-        } else {
-            format!(
-                "zcash:{}?amount={:.8}&memo={}",
-                invoice.payment_address, price_zec, memo_b64
-            )
-        }
+    let bps = if fee_config.is_some() {
+        crate::referrals::service_bps(pool, invoice_id).await?
     } else {
-        format!(
-            "zcash:{}?amount={:.8}&memo={}",
-            invoice.payment_address, price_zec, memo_b64
-        )
+        0
     };
+    let zcash_uri = direct_fee::payment_uri(
+        &invoice.payment_address, &invoice.memo_code, invoice_id, price_zatoshis, fee_config, bps,
+    );
 
     let result = sqlx::query(
         "UPDATE invoices SET status = 'pending',
