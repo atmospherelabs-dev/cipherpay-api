@@ -77,7 +77,7 @@ load_instance() {
         die "No settings for instance '$instance' ($file)"
     fi
 
-    DATABASE_PATH=${DATABASE_PATH:-$ROOT/cipherpay.db}
+    DATABASE_PATH=${DATABASE_PATH:-$ROOT/data/cipherpay.db}
     SERVICE_GROUP=${SERVICE_GROUP:-$SERVICE_USER}
     [[ $ROOT == /* && $DATABASE_PATH == /* ]] || die "ROOT and DATABASE_PATH must be absolute"
     [[ $SERVICE =~ ^[A-Za-z0-9@._-]+\.service$ ]] || die "SERVICE must be a .service unit name"
@@ -115,9 +115,9 @@ parse_settings() {
 }
 
 # Paths root writes to or chowns must not be symlinks, and the releases
-# directory must be root-owned: on mainnet the service account owns $ROOT
-# (SQLite needs to create -wal/-shm next to the database), so it could
-# otherwise point them at files elsewhere for root to change.
+# directory must be root-owned. $ROOT is root-owned, but the service account
+# owns the database directory (SQLite creates -wal/-shm beside the database),
+# so it could point those paths at files elsewhere for root to change.
 check_paths_safe() {
     local file
     for file in "$DATABASE_PATH" "$DATABASE_PATH-wal" "$DATABASE_PATH-shm" "$RELEASES"; do

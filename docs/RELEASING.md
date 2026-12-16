@@ -51,7 +51,7 @@ defaults, which match the mainnet host:
 |---|---|---|
 | `SERVICE` | `cipherpay-api.service` | systemd unit |
 | `ROOT` | `/opt/cipherpay-api` | releases go in `$ROOT/releases` |
-| `DATABASE_PATH` | `$ROOT/cipherpay.db` | absolute SQLite path |
+| `DATABASE_PATH` | `$ROOT/data/cipherpay.db` | absolute SQLite path |
 | `PORT` | `3080` | local health check port |
 | `SERVICE_USER` / `SERVICE_GROUP` | `cipherpay` | runs the candidate and owns the database |
 | `DEPLOY_POLICY` | `manual` | `manual`, `latest-main` or `promoted` |
@@ -59,6 +59,20 @@ defaults, which match the mainnet host:
 | `REQUIRE_DATA_MIGRATIONS_APPLIED` | `true` | refuse builds whose first start would run data migrations |
 | `STALE_COMMITS` / `STALE_DAYS` | `10` / `7` | when `status` reports stale |
 | `KEEP_RELEASES` | `3` | releases kept by the timer's prune |
+
+### Host layout
+
+Both hosts use the same layout (mainnet since 2026-12-16):
+
+- `$ROOT` and `$ROOT/releases` are owned by root. The service account cannot
+  rename or replace anything root later writes to.
+- `$ROOT/data` (`0700`, service account) holds the database and its
+  `-wal`/`-shm` files, and is the unit's `WorkingDirectory` and only
+  `ReadWritePaths` entry (`ProtectSystem=strict`).
+- The API environment is `/etc/<service>/cipherpay.env` (`0640`, `root:<service group>`)
+  with an absolute `DATABASE_URL=sqlite:$ROOT/data/cipherpay.db`.
+- On mainnet, `cipherpay-backup.timer` takes a verified daily snapshot of the
+  database into the root-only `$ROOT/backups`, keeping 14 days.
 
 ## Manual steps
 
