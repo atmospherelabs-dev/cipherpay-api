@@ -26,7 +26,7 @@ in_lib() { (source ./lib.sh; "$@"); }
 check_defaults() {
     load_instance mainnet
     [[ $SERVICE == cipherpay-api.service && $ROOT == /opt/cipherpay-api && $PORT == 3080 ]] &&
-    [[ $DATABASE_PATH == /opt/cipherpay-api/cipherpay.db && $SERVICE_USER == cipherpay && $SERVICE_GROUP == cipherpay ]] &&
+    [[ $DATABASE_PATH == /opt/cipherpay-api/data/cipherpay.db && $SERVICE_USER == cipherpay && $SERVICE_GROUP == cipherpay ]] &&
     [[ $DEPLOY_POLICY == manual && $HEALTH_URL == http://127.0.0.1:3080/api/health ]] &&
     [[ $DROPIN == /etc/systemd/system/cipherpay-api.service.d/zz-release.conf ]]
 }
@@ -159,15 +159,15 @@ expect "symlinked command finds lib.sh" 0 symlinked_status
 
 # --- symlinked paths --------------------------------------------------------
 sroot=$work/opt/symlinked
-mkdir -p "$sroot/releases"
+mkdir -p "$sroot/releases" "$sroot/data"
 printf 'ROOT=%s\n' "$sroot" > "$CIPHERPAY_RELEASE_CONFIG_DIR/symlinked.env"
 paths_safe() { (source ./lib.sh; load_instance symlinked; check_paths_safe); }
 expect "real database and releases paths pass" 0 paths_safe
-ln -s /etc/hostname "$sroot/cipherpay.db"
+ln -s /etc/hostname "$sroot/data/cipherpay.db"
 expect "symlinked database is refused" 1 paths_safe
-rm "$sroot/cipherpay.db"; ln -s /etc/hostname "$sroot/cipherpay.db-wal"
+rm "$sroot/data/cipherpay.db"; ln -s /etc/hostname "$sroot/data/cipherpay.db-wal"
 expect "symlinked WAL file is refused" 1 paths_safe
-rm "$sroot/cipherpay.db-wal"; mv "$sroot/releases" "$sroot/real-releases"; ln -s "$sroot/real-releases" "$sroot/releases"
+rm "$sroot/data/cipherpay.db-wal"; mv "$sroot/releases" "$sroot/real-releases"; ln -s "$sroot/real-releases" "$sroot/releases"
 expect "symlinked releases directory is refused" 1 paths_safe
 
 # --- trust checks ----------------------------------------------------------
