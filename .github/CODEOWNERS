@@ -1,0 +1,78 @@
+# Paths that need a maintainer's review: agent instruction files, content
+# that language models read, and security-critical code. See "Untrusted
+# content" in AGENTS.md. Keep this list in step with PATTERNS in
+# .github/workflows/sensitive-paths.yml.
+
+# Agent instruction files, wherever they appear.
+AGENTS.md                               @Kenbak
+AGENTS.override.md                      @Kenbak
+CLAUDE.md                               @Kenbak
+.cursor/                                @Kenbak
+.cursorrules                            @Kenbak
+.claude/                                @Kenbak
+.agents/                                @Kenbak
+SKILL.md                                @Kenbak
+/.github/copilot-instructions.md        @Kenbak
+
+# This policy's own enforcement.
+/.github/CODEOWNERS                     @Kenbak
+/.github/workflows/sensitive-paths.yml  @Kenbak
+
+# Payments, amounts and invoices.
+/src/invoices/                          @Kenbak
+/src/scanner/                           @Kenbak
+/src/billing/                           @Kenbak
+/src/prices/                            @Kenbak
+/src/payment_links/                     @Kenbak
+/src/subscriptions/                     @Kenbak
+/src/sessions/                          @Kenbak
+/src/crosschain.rs                      @Kenbak
+/src/crosschain/                        @Kenbak
+/src/referrals.rs                       @Kenbak
+/src/referrals/                         @Kenbak
+/src/addresses.rs                       @Kenbak
+/src/validation.rs                      @Kenbak
+/src/api/invoices.rs                    @Kenbak
+/src/api/invoice_routes.rs              @Kenbak
+/src/api/x402.rs                        @Kenbak
+/src/api/sessions.rs                    @Kenbak
+/src/api/rates.rs                       @Kenbak
+
+# Keys, authentication and secrets.
+/src/crypto.rs                          @Kenbak
+/src/api_keys/                          @Kenbak
+/src/api/auth.rs                        @Kenbak
+/src/api/keys.rs                        @Kenbak
+/src/api/passkey.rs                     @Kenbak
+/src/api/admin.rs                       @Kenbak
+/src/api/client_ip.rs                   @Kenbak
+/src/config.rs                          @Kenbak
+/src/merchants/                         @Kenbak
+
+# Webhooks and events.
+/src/webhooks/                          @Kenbak
+/src/events/                            @Kenbak
+
+# Checkout scripts served to customers.
+/widget/                                @Kenbak
+/ui/                                    @Kenbak
+
+# Database.
+/migrations/                            @Kenbak
+/src/db.rs                              @Kenbak
+/src/db/                                @Kenbak
+
+# Release, deploy and repair.
+/scripts/release/                       @Kenbak
+/scripts/deploy-audit.sh                @Kenbak
+/scripts/rollback-audit.sh              @Kenbak
+/scripts/repair-orphan-payments.py      @Kenbak
+/scripts/backup.py                      @Kenbak
+/Dockerfile                             @Kenbak
+/docker-compose.yml                     @Kenbak
+/Cargo.toml                             @Kenbak
+/.github/workflows/                     @Kenbak
+
+# Docs that developers and models read.
+/docs/AI_AGENTS.md                      @Kenbak
+/SPEC.md                                @Kenbak
