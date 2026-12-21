@@ -49,8 +49,7 @@ pub async fn create(
         }
     };
 
-    let fee_config =
-        crate::billing::fee_config_for_merchant(pool.get_ref(), &merchant.id, &config).await;
+    let fee_config = crate::billing::fee_config(&config);
 
     match invoices::create_invoice(
         pool.get_ref(),
@@ -373,13 +372,7 @@ pub async fn finalize(
         }
     };
 
-    let fee_config = match invoices::get_invoice(pool.get_ref(), &invoice_id).await {
-        Ok(Some(inv)) => {
-            crate::billing::fee_config_for_merchant(pool.get_ref(), &inv.merchant_id, &config).await
-        }
-        _ => None,
-    };
-
+    let fee_config = crate::billing::fee_config(&config);
     match invoices::finalize_invoice(pool.get_ref(), &invoice_id, &rates, fee_config.as_ref()).await
     {
         Ok(inv) => {

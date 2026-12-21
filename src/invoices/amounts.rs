@@ -1,5 +1,3 @@
-pub(crate) const MIN_FEE_ZEC: f64 = 0.0001;
-
 pub fn zatoshis_to_zec(z: i64) -> f64 {
     format!("{:.8}", z as f64 / 100_000_000.0)
         .parse::<f64>()

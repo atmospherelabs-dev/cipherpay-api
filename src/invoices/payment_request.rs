@@ -131,7 +131,7 @@ pub fn outputs(
     let mut result = Vec::with_capacity(parsed.len());
     for (index, (address, amount, memo)) in parsed.into_iter().enumerate() {
         if index == 0 {
-            // URI amounts are formatted from a float; allow 1 zatoshi of
+            // Legacy URIs used floating-point amounts; allow 1 zatoshi of
             // formatting difference but never pay less than the stored price.
             if address != payment_address || memo != memo_code || (amount - price_zatoshis).abs() > 1 {
                 return None;
