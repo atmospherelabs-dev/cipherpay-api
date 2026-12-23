@@ -113,7 +113,14 @@ pub async fn me(req: HttpRequest, pool: web::Data<SqlitePool>) -> HttpResponse {
         }
     };
 
-    let stats = get_merchant_stats(pool.get_ref(), &merchant.id).await;
+    // A failed query must not read as "nothing received".
+    let stats = match get_merchant_stats(pool.get_ref(), &merchant.id).await {
+        Ok(stats) => stats,
+        Err(e) => {
+            tracing::error!(error = %e, "Failed to load merchant totals");
+            return internal_error();
+        }
+    };
 
     let masked_secret = if merchant.webhook_secret.len() > 12 {
         format!("{}...", &merchant.webhook_secret[..12])
@@ -193,135 +200,247 @@ pub async fn me(req: HttpRequest, pool: web::Data<SqlitePool>) -> HttpResponse {
     }))
 }
 
-/// GET /api/merchants/me/invoices -- list invoices for the authenticated merchant
-pub async fn my_invoices(req: HttpRequest, pool: web::Data<SqlitePool>) -> HttpResponse {
-    let merchant = match resolve_full_session(&req, &pool).await {
-        Some(m) => m,
-        None => {
-            return HttpResponse::Unauthorized().json(serde_json::json!({
-                "error": "Not authenticated"
-            }));
-        }
+const INVOICE_COLUMNS: &str = "id, merchant_id, memo_code, product_id, product_name, size,
+    price_eur, price_usd, currency, price_zec, zec_rate_at_creation,
+    amount, price_id, subscription_id,
+    payment_address, zcash_uri,
+    NULL AS merchant_name,
+    refund_address, status, detected_txid, detected_at,
+    confirmed_at, refunded_at, refund_txid, expires_at, purge_after, created_at,
+    orchard_receiver_hex, diversifier_index,
+    price_zatoshis, received_zatoshis,
+    payment_link_id, is_donation, campaign_counted,
+    confirmed_rate, confirmed_fiat_amount";
+
+/// A payment arrived but did not cover the invoice. Limited to recent invoices
+/// because an expired one can never be cleared.
+macro_rules! needs_attention {
+    () => {
+        "(received_zatoshis > 0 AND status IN ('underpaid', 'expired')
+          AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 days'))"
     };
+}
 
-    let rows = sqlx::query_as::<_, crate::invoices::Invoice>(
-        "SELECT id, merchant_id, memo_code, product_id, product_name, size,
-         price_eur, price_usd, currency, price_zec, zec_rate_at_creation,
-         amount, price_id, subscription_id,
-         payment_address, zcash_uri,
-         NULL AS merchant_name,
-         refund_address, status, detected_txid, detected_at,
-         confirmed_at, refunded_at, refund_txid, expires_at, purge_after, created_at,
-         orchard_receiver_hex, diversifier_index,
-         price_zatoshis, received_zatoshis,
-         payment_link_id, is_donation, campaign_counted,
-         confirmed_rate, confirmed_fiat_amount
-         FROM invoices WHERE merchant_id = ?
-         ORDER BY created_at DESC LIMIT 100",
-    )
-    .bind(&merchant.id)
-    .fetch_all(pool.get_ref())
-    .await;
+/// Conditions for [`InvoiceFilter`]. Binds: ?1 merchant, ?2 status, ?3 type,
+/// ?4 from, ?5 to, ?6 search. Fee settlements are payments to CipherPay, not to
+/// the merchant, so they only appear when asked for with `type=billing`.
+pub(super) const INVOICE_FILTER_SQL: &str = concat!(
+    "merchant_id = ?1
+     AND (memo_code LIKE 'SETTLE-%') = (?3 IS NOT NULL AND ?3 = 'billing')
+     AND (?2 IS NULL OR status = ?2
+          OR (?2 = 'paid' AND status IN ('confirmed', 'refunded'))
+          OR (?2 = 'attention' AND ",
+    needs_attention!(),
+    "))
+     AND (?3 IS NULL OR ?3 = 'billing'
+          OR (?3 = 'donation' AND is_donation = 1)
+          OR (?3 IN ('payment', 'recurring') AND is_donation = 0
+              AND (?3 = 'recurring') = EXISTS (SELECT 1 FROM prices p
+                   WHERE p.id = invoices.price_id AND p.price_type = 'recurring')))
+     AND (?4 IS NULL OR created_at >= ?4)
+     AND (?5 IS NULL OR created_at <= ?5)
+     AND (?6 IS NULL OR id = ?6
+          OR instr(lower(memo_code), lower(?6)) > 0
+          OR instr(lower(COALESCE(product_name, '')), lower(?6)) > 0)"
+);
 
-    match rows {
-        Ok(invoices) => {
-            let crosschain_ids: std::collections::HashSet<String> = match sqlx::query_scalar::<_, String>(
-                "SELECT i.id FROM invoices i WHERE i.merchant_id = ? AND EXISTS (SELECT 1 FROM crosschain_attempts c WHERE c.invoice_id = i.id) ORDER BY i.created_at DESC LIMIT 100",
-            ).bind(&merchant.id).fetch_all(pool.get_ref()).await {
-                Ok(ids) => ids.into_iter().collect(),
-                Err(e) => {
-                    tracing::error!(error = %e, "Failed to load invoice payment methods");
-                    return HttpResponse::InternalServerError().json(serde_json::json!({"error":"Internal error"}));
-                }
-            };
-            let event_product_ids: std::collections::HashSet<String> =
-                sqlx::query_scalar::<_, String>(
-                    "SELECT product_id FROM events WHERE merchant_id = ?",
-                )
-                .bind(&merchant.id)
-                .fetch_all(pool.get_ref())
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+#[derive(Debug, Default, Deserialize)]
+pub struct InvoiceFilter {
+    /// An invoice status, `paid` (confirmed or refunded) or `attention`.
+    pub status: Option<String>,
+    /// `payment`, `donation`, `recurring` or `billing`.
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub q: Option<String>,
+}
 
-            let luma_product_ids: std::collections::HashSet<String> =
-                sqlx::query_scalar::<_, String>(
-                    "SELECT product_id FROM events WHERE merchant_id = ? AND luma_event_id IS NOT NULL",
-                )
-                .bind(&merchant.id)
-                .fetch_all(pool.get_ref())
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+#[derive(Debug, Default, Deserialize)]
+pub struct InvoicePage {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
 
-            let price_ids: Vec<String> = invoices
-                .iter()
-                .filter_map(|inv| inv.price_id.clone())
-                .collect();
-            let price_labels: std::collections::HashMap<String, String> = if price_ids.is_empty() {
-                std::collections::HashMap::new()
-            } else {
-                use sqlx::Row;
-                let placeholders = price_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-                let query_str = format!(
-                    "SELECT id, label FROM prices WHERE id IN ({}) AND label IS NOT NULL",
-                    placeholders
-                );
-                // Only "?" placeholders are interpolated; every price id is bound.
-                let mut q = sqlx::query(sqlx::AssertSqlSafe(query_str));
-                for pid in &price_ids {
-                    q = q.bind(pid);
-                }
-                q.fetch_all(pool.get_ref())
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|r| (r.get::<String, _>("id"), r.get::<String, _>("label")))
-                    .collect()
-            };
+fn internal_error() -> HttpResponse {
+    HttpResponse::InternalServerError().json(serde_json::json!({ "error": "Internal error" }))
+}
 
-            let access: std::collections::HashMap<String,String> = sqlx::query_as::<_,(String,String)>("SELECT a.invoice_id,a.token FROM checkout_access a JOIN invoices i ON i.id=a.invoice_id WHERE i.merchant_id=?")
-                .bind(&merchant.id).fetch_all(pool.get_ref()).await.unwrap_or_default().into_iter().collect();
-            let enriched: Vec<serde_json::Value> = invoices
-                .iter()
-                .map(|inv| {
-                    let mut val = serde_json::to_value(inv).unwrap_or(serde_json::json!({}));
-                    if let serde_json::Value::Object(ref mut map) = val {
-                        if let Some(token)=access.get(&inv.id) { map.insert("checkout_token".into(),serde_json::json!(token)); }
-                        let is_event = inv
-                            .product_id
-                            .as_ref()
-                            .map(|pid| event_product_ids.contains(pid))
-                            .unwrap_or(false);
-                        let is_luma = inv
-                            .product_id
-                            .as_ref()
-                            .map(|pid| luma_product_ids.contains(pid))
-                            .unwrap_or(false);
-                        map.insert("is_event".into(), serde_json::json!(is_event));
-                        map.insert("is_luma".into(), serde_json::json!(is_luma));
-                        map.insert(
-                            "is_crosschain".into(),
-                            serde_json::json!(crosschain_ids.contains(&inv.id)),
-                        );
-                        let label = inv.price_id.as_ref().and_then(|pid| price_labels.get(pid));
-                        map.insert("price_label".into(), serde_json::json!(label));
-                    }
-                    val
-                })
-                .collect();
-
-            HttpResponse::Ok().json(enriched)
+/// GET /api/merchants/me/invoices -- list invoices for the authenticated merchant.
+/// With `limit`, returns one filtered page: `{ invoices, total }`. Without it,
+/// returns the newest 100 as a bare array, as before.
+pub async fn my_invoices(
+    req: HttpRequest,
+    pool: web::Data<SqlitePool>,
+    filter: web::Query<InvoiceFilter>,
+    page: web::Query<InvoicePage>,
+) -> HttpResponse {
+    let merchant = match require_full_session(&req, &pool).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let result = match page.limit {
+        Some(limit) => {
+            let offset = page.offset.unwrap_or(0).max(0);
+            invoice_page(&pool, &merchant.id, &filter, limit.clamp(1, 100), offset).await
         }
+        None => latest_invoices(&pool, &merchant.id).await,
+    };
+    match result {
+        Ok(body) => HttpResponse::Ok().json(body),
         Err(e) => {
             tracing::error!(error = %e, "Failed to list merchant invoices");
-            HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": "Internal error"
-            }))
+            internal_error()
         }
     }
+}
+
+/// GET /api/merchants/me/invoices/{id} -- one invoice of the authenticated merchant
+pub async fn my_invoice(
+    req: HttpRequest,
+    pool: web::Data<SqlitePool>,
+    path: web::Path<String>,
+) -> HttpResponse {
+    let merchant = match require_full_session(&req, &pool).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    match one_invoice(&pool, &merchant.id, &path).await {
+        Ok(Some(invoice)) => HttpResponse::Ok().json(invoice),
+        Ok(None) => HttpResponse::NotFound().json(serde_json::json!({ "error": "Invoice not found" })),
+        Err(e) => {
+            tracing::error!(error = %e, "Failed to load merchant invoice");
+            internal_error()
+        }
+    }
+}
+
+async fn latest_invoices(pool: &SqlitePool, merchant_id: &str) -> anyhow::Result<serde_json::Value> {
+    // Only constants are interpolated; every value is bound.
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {INVOICE_COLUMNS} FROM invoices WHERE merchant_id = ?
+         ORDER BY created_at DESC LIMIT 100"
+    )))
+    .bind(merchant_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(enrich_invoices(pool, merchant_id, rows).await?.into())
+}
+
+async fn invoice_page(
+    pool: &SqlitePool,
+    merchant_id: &str,
+    filter: &InvoiceFilter,
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<serde_json::Value> {
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM invoices WHERE {INVOICE_FILTER_SQL}"
+    )))
+    .bind(merchant_id)
+    .bind(&filter.status)
+    .bind(&filter.kind)
+    .bind(&filter.from)
+    .bind(&filter.to)
+    .bind(&filter.q)
+    .fetch_one(pool)
+    .await?;
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {INVOICE_COLUMNS} FROM invoices WHERE {INVOICE_FILTER_SQL}
+         ORDER BY created_at DESC, id DESC LIMIT ?7 OFFSET ?8"
+    )))
+    .bind(merchant_id)
+    .bind(&filter.status)
+    .bind(&filter.kind)
+    .bind(&filter.from)
+    .bind(&filter.to)
+    .bind(&filter.q)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok(serde_json::json!({
+        "invoices": enrich_invoices(pool, merchant_id, rows).await?,
+        "total": total,
+    }))
+}
+
+async fn one_invoice(
+    pool: &SqlitePool,
+    merchant_id: &str,
+    invoice_id: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {INVOICE_COLUMNS} FROM invoices WHERE merchant_id = ? AND id = ?"
+    )))
+    .bind(merchant_id)
+    .bind(invoice_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(enrich_invoices(pool, merchant_id, rows).await?.pop())
+}
+
+/// Add what the dashboard shows beside the invoice row itself.
+async fn enrich_invoices(
+    pool: &SqlitePool,
+    merchant_id: &str,
+    invoices: Vec<crate::invoices::Invoice>,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    use std::collections::{HashMap, HashSet};
+    let ids = serde_json::to_string(&invoices.iter().map(|i| &i.id).collect::<Vec<_>>())?;
+    let price_ids =
+        serde_json::to_string(&invoices.iter().filter_map(|i| i.price_id.as_ref()).collect::<Vec<_>>())?;
+
+    let crosschain: HashSet<String> = sqlx::query_scalar(
+        "SELECT invoice_id FROM crosschain_attempts WHERE invoice_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let access: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT invoice_id, token FROM checkout_access WHERE invoice_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let price_labels: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT id, label FROM prices WHERE label IS NOT NULL AND id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&price_ids)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let events: HashMap<String, bool> = sqlx::query_as::<_, (String, bool)>(
+        "SELECT product_id, MAX(luma_event_id IS NOT NULL) FROM events
+         WHERE merchant_id = ? AND product_id IS NOT NULL GROUP BY product_id",
+    )
+    .bind(merchant_id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+
+    invoices
+        .iter()
+        .map(|inv| {
+            let mut val = serde_json::to_value(inv)?;
+            let event = inv.product_id.as_ref().and_then(|id| events.get(id));
+            if let Some(token) = access.get(&inv.id) {
+                val["checkout_token"] = token.as_str().into();
+            }
+            val["is_event"] = event.is_some().into();
+            val["is_luma"] = event.copied().unwrap_or(false).into();
+            val["is_crosschain"] = crosschain.contains(&inv.id).into();
+            val["price_label"] =
+                serde_json::json!(inv.price_id.as_ref().and_then(|id| price_labels.get(id)));
+            Ok(val)
+        })
+        .collect()
 }
 
 /// GET /api/merchants/me/webhooks -- list webhook deliveries for the authenticated merchant
@@ -1213,27 +1332,37 @@ pub async fn recover_confirm(
     }
 }
 
-async fn get_merchant_stats(pool: &SqlitePool, merchant_id: &str) -> serde_json::Value {
-    let row = sqlx::query_as::<_, (i64, i64, f64)>(
-        "SELECT
-            COUNT(*) as total,
-            COUNT(CASE WHEN status = 'confirmed' THEN 1 END) as confirmed,
-            COALESCE(SUM(CASE WHEN status = 'confirmed' THEN price_zec ELSE 0.0 END), 0.0) as total_zec
-         FROM invoices WHERE merchant_id = ?"
-    )
-    .bind(merchant_id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or((0, 0, 0.0));
+/// Totals over the merchant's own payments. Fee settlements are excluded.
+async fn get_merchant_stats(
+    pool: &SqlitePool,
+    merchant_id: &str,
+) -> Result<serde_json::Value, sqlx::Error> {
+    let (total, confirmed, total_zec, paid, received, attention): (i64, i64, f64, i64, i64, i64) =
+        sqlx::query_as(concat!(
+            "SELECT
+                COUNT(*),
+                COUNT(CASE WHEN status = 'confirmed' THEN 1 END),
+                COALESCE(SUM(CASE WHEN status = 'confirmed' THEN price_zec END), 0.0),
+                COUNT(CASE WHEN status IN ('confirmed', 'refunded') THEN 1 END),
+                COALESCE(SUM(CASE WHEN status IN ('confirmed', 'refunded') THEN received_zatoshis END), 0),
+                COUNT(CASE WHEN ",
+            needs_attention!(),
+            " THEN 1 END)
+             FROM invoices WHERE merchant_id = ? AND memo_code NOT LIKE 'SETTLE-%'"
+        ))
+        .bind(merchant_id)
+        .fetch_one(pool)
+        .await?;
 
-    serde_json::json!({
+    Ok(serde_json::json!({
         "payment_methods": crate::crosschain::fees::payment_methods(pool, merchant_id).await.ok(),
-        "total_invoices": row.0,
-        "confirmed": row.1,
-        "total_zec": row.2,
-    })
+        "total_invoices": total,
+        "confirmed": confirmed,
+        "total_zec": total_zec,
+        "paid": paid,
+        "received_zatoshis": received,
+        "needs_attention": attention,
+    }))
 }
 
 fn validate_update(
@@ -1572,5 +1701,93 @@ mod payment_email_tests {
         .await
         .unwrap();
         assert_eq!(saved, (String::new(), false));
+    }
+}
+
+#[cfg(test)]
+mod dashboard_tests {
+    use super::*;
+
+    async fn fixture() -> SqlitePool {
+        let pool = crate::repair_tests::pool().await;
+        for m in ["shop", "other"] {
+            crate::repair_tests::merchant(&pool, m).await;
+        }
+        for (id, merchant, memo, status, received, donation, age) in [
+            ("a", "shop", "CP-A", "confirmed", 100, 0, 1),
+            ("b", "shop", "CP-B", "refunded", 50, 0, 2),
+            ("c", "shop", "CP-C", "confirmed", 7, 1, 3),
+            ("d", "shop", "CP-D", "expired", 0, 0, 4),
+            ("e", "shop", "CP-E", "expired", 3, 0, 5),
+            ("f", "shop", "CP-F", "expired", 3, 0, 60),
+            ("g", "shop", "CP-G", "underpaid", 2, 0, 0),
+            ("h", "shop", "SETTLE-H", "confirmed", 900, 0, 1),
+            ("z", "other", "CP-Z", "confirmed", 5000, 0, 1),
+        ] {
+            crate::repair_tests::invoice(&pool, id, merchant).await;
+            sqlx::query(
+                "UPDATE invoices SET memo_code = ?, status = ?, received_zatoshis = ?, is_donation = ?,
+                 product_name = 'Item ' || id,
+                 created_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-' || ? || ' days') WHERE id = ?",
+            )
+            .bind(memo)
+            .bind(status)
+            .bind(received)
+            .bind(donation)
+            .bind(age)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool
+    }
+
+    async fn ids(pool: &SqlitePool, filter: InvoiceFilter, limit: i64, offset: i64) -> (String, i64) {
+        let page = invoice_page(pool, "shop", &filter, limit, offset).await.unwrap();
+        let ids = page["invoices"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
+        (ids, page["total"].as_i64().unwrap())
+    }
+
+    #[actix_web::test]
+    async fn totals_count_money_received_and_exclude_fee_settlements() {
+        let pool = fixture().await;
+        let stats = get_merchant_stats(&pool, "shop").await.unwrap();
+        assert_eq!(stats["total_invoices"], 7);
+        assert_eq!(stats["confirmed"], 2);
+        assert_eq!(stats["paid"], 3);
+        assert_eq!(stats["received_zatoshis"], 157);
+        assert_eq!(stats["needs_attention"], 2);
+        pool.close().await;
+        assert!(get_merchant_stats(&pool, "shop").await.is_err());
+    }
+
+    #[actix_web::test]
+    async fn invoices_can_be_paged_filtered_and_searched() {
+        let pool = fixture().await;
+        let status = |s: &str| InvoiceFilter { status: Some(s.into()), ..Default::default() };
+        let kind = |k: &str| InvoiceFilter { kind: Some(k.into()), ..Default::default() };
+        let q = |q: &str| InvoiceFilter { q: Some(q.into()), ..Default::default() };
+
+        assert_eq!(ids(&pool, Default::default(), 3, 0).await, ("gab".into(), 7));
+        assert_eq!(ids(&pool, Default::default(), 3, 3).await, ("cde".into(), 7));
+        assert_eq!(ids(&pool, status("paid"), 25, 0).await, ("abc".into(), 3));
+        assert_eq!(ids(&pool, status("attention"), 25, 0).await, ("ge".into(), 2));
+        assert_eq!(ids(&pool, status("expired"), 25, 0).await, ("def".into(), 3));
+        assert_eq!(ids(&pool, kind("donation"), 25, 0).await, ("c".into(), 1));
+        assert_eq!(ids(&pool, kind("payment"), 25, 0).await, ("gabdef".into(), 6));
+        assert_eq!(ids(&pool, kind("recurring"), 25, 0).await, (String::new(), 0));
+        assert_eq!(ids(&pool, kind("billing"), 25, 0).await, ("h".into(), 1));
+        assert_eq!(ids(&pool, q("cp-d"), 25, 0).await, ("d".into(), 1));
+        assert_eq!(ids(&pool, q("item b"), 25, 0).await, ("b".into(), 1));
+        assert_eq!(ids(&pool, q("%"), 25, 0).await, (String::new(), 0));
+    }
+
+    #[actix_web::test]
+    async fn a_merchant_only_sees_their_own_invoice() {
+        let pool = fixture().await;
+        assert_eq!(one_invoice(&pool, "shop", "a").await.unwrap().unwrap()["memo_code"], "CP-A");
+        assert!(one_invoice(&pool, "shop", "z").await.unwrap().is_none());
+        assert_eq!(latest_invoices(&pool, "shop").await.unwrap().as_array().unwrap().len(), 8);
     }
 }

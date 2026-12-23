@@ -378,44 +378,39 @@ pub async fn update_refund_address(
     }
 }
 
-#[derive(Deserialize)]
-pub struct ExportQuery {
-    pub from: Option<String>,
-    pub to: Option<String>,
-    pub status: Option<String>,
-}
-
-/// GET /api/invoices/export/csv — download confirmed invoices as CSV for accounting.
+/// GET /api/invoices/export/csv — download invoices as CSV for accounting. Takes the
+/// same filters as the invoice list. Status defaults to `confirmed`; `all` includes every status.
 pub async fn export_csv(
     req: actix_web::HttpRequest,
     pool: web::Data<SqlitePool>,
-    query: web::Query<ExportQuery>,
+    query: web::Query<auth::InvoiceFilter>,
 ) -> actix_web::HttpResponse {
     let merchant = match auth::require_full_session(&req, pool.get_ref()).await {
         Ok(m) => m,
         Err(r) => return r,
     };
 
-    let status_filter = query.status.as_deref().unwrap_or("confirmed");
+    let status = match query.status.as_deref() {
+        Some("all") => None,
+        status => Some(status.unwrap_or("confirmed")),
+    };
 
-    let rows = sqlx::query(
+    // Only constants are interpolated; every value is bound.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT id, memo_code, product_name, currency, amount,
          price_zec, zec_rate_at_creation, price_zatoshis, received_zatoshis,
          confirmed_rate, confirmed_fiat_amount,
          status, detected_txid, created_at, confirmed_at, refunded_at
-         FROM invoices
-         WHERE merchant_id = ?
-           AND status = ?
-           AND (? IS NULL OR created_at >= ?)
-           AND (? IS NULL OR created_at <= ?)
+         FROM invoices WHERE {}
          ORDER BY created_at ASC",
-    )
+        auth::INVOICE_FILTER_SQL
+    )))
     .bind(&merchant.id)
-    .bind(status_filter)
-    .bind(&query.from)
+    .bind(status)
+    .bind(&query.kind)
     .bind(&query.from)
     .bind(&query.to)
-    .bind(&query.to)
+    .bind(&query.q)
     .fetch_all(pool.get_ref())
     .await;
 
@@ -531,6 +526,7 @@ pub async fn ledger_by_token(
          status, detected_txid, created_at, confirmed_at
          FROM invoices
          WHERE merchant_id = ? AND status IN ('confirmed', 'refunded')
+           AND memo_code NOT LIKE 'SETTLE-%'
          ORDER BY created_at DESC LIMIT 500",
     )
     .bind(&merchant_id)

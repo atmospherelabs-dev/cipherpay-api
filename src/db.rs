@@ -437,6 +437,15 @@ pub async fn create_pool(database_url: &str) -> anyhow::Result<SqlitePool> {
 
     run_tracked_migration(&pool, "crosschain_dismissals_v2026_11_15", || crate::crosschain::operations::migrate_dismissals(&pool)).await?;
 
+    // The dashboard lists and totals invoices by merchant, newest first. Runs after the
+    // schema migrations, which can rebuild the table and drop its indexes.
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_invoices_merchant_created
+         ON invoices(merchant_id, created_at)",
+    )
+    .execute(&pool)
+    .await?;
+
     Ok(pool)
 }
 

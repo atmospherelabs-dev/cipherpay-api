@@ -279,8 +279,10 @@ async fn main() -> anyhow::Result<()> {
         };
 
         App::new()
-            .wrap(cors)
             .wrap(Governor::new(&rate_limit))
+            // Outside the rate limiter, so browser preflights are not counted and
+            // a 429 reaches the page as a 429 instead of a network error.
+            .wrap(cors)
             .wrap(
                 middleware::DefaultHeaders::new()
                     .add(("X-Content-Type-Options", "nosniff"))
