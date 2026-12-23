@@ -20,12 +20,10 @@ pub(super) fn collect_mempool_invoice_totals(
     raw_hex: &str,
     cached_keys: &[(String, super::decrypt::CachedKeys)],
     invoice_index: &matching::InvoiceIndex<'_>,
-    campaign_addresses: &[crate::payment_links::CampaignAddress],
     source: MempoolSource,
-) -> anyhow::Result<(InvoiceTotals, CampaignTotals)> {
+) -> anyhow::Result<InvoiceTotals> {
     super::decrypt::validate_raw_transaction(raw_hex)?;
     let mut invoice_totals = HashMap::new();
-    let mut campaign_totals: CampaignTotals = HashMap::new();
 
     for (merchant_id, keys) in cached_keys {
         match super::decrypt::try_decrypt_with_keys(raw_hex, keys) {
@@ -45,14 +43,6 @@ pub(super) fn collect_mempool_invoice_totals(
                             .entry(invoice.id.clone())
                             .or_insert((invoice.clone(), 0));
                         entry.1 += output.amount_zatoshis as i64;
-                    } else if let Some(campaign) = campaign_addresses
-                        .iter()
-                        .find(|c| c.campaign_address_hex == recipient_hex)
-                    {
-                        let entry = campaign_totals
-                            .entry(campaign.link_id.clone())
-                            .or_insert((campaign.clone(), 0));
-                        entry.1 += output.amount_zatoshis as i64;
                     }
                 }
             }
@@ -60,7 +50,7 @@ pub(super) fn collect_mempool_invoice_totals(
         }
     }
 
-    Ok((invoice_totals, campaign_totals))
+    Ok(invoice_totals)
 }
 
 /// Tiny payments are ignored so they cannot keep an invoice alive, unless they complete
@@ -146,37 +136,29 @@ pub(super) async fn apply_mempool_invoice_totals(
     Ok(newly_detected)
 }
 
-/// Attribute direct (off-invoice) donations to campaign catch-all addresses.
-/// Uses INSERT OR IGNORE for idempotency — safe from both mempool and block paths.
+/// Attribute direct (off-invoice) donations found in a mined block to their campaign.
+/// Mempool sightings are not counted: they may never be mined. An error leaves the block
+/// checkpoint in place, so the donation is retried rather than lost.
 pub(super) async fn apply_campaign_totals(
     pool: &SqlitePool,
     txid: &str,
     campaign_totals: &CampaignTotals,
     price_service: &crate::invoices::pricing::PriceService,
-) {
+) -> anyhow::Result<()> {
     for (link_id, (campaign, zat_total)) in campaign_totals {
         if *zat_total <= 0 {
             continue;
         }
-        let zec_amount = *zat_total as f64 / 100_000_000.0;
-        let rates = price_service.get_rates().await;
-        let cents = match rates {
-            Ok(r) => {
-                let rate = match campaign.currency.as_str() {
-                    "USD" => r.zec_usd,
-                    "GBP" => r.zec_gbp,
-                    "CAD" => r.zec_cad,
-                    "BRL" => r.zec_brl,
-                    _ => r.zec_eur,
-                };
-                (zec_amount * rate * 100.0) as i64
-            }
-            Err(_) => {
-                tracing::warn!(link_id, "No price data for direct donation, skipping");
-                continue;
-            }
+        let r = price_service.get_rates().await?;
+        let rate = match campaign.currency.as_str() {
+            "USD" => r.zec_usd,
+            "GBP" => r.zec_gbp,
+            "CAD" => r.zec_cad,
+            "BRL" => r.zec_brl,
+            _ => r.zec_eur,
         };
-        match crate::payment_links::record_campaign_donation(
+        let cents = (*zat_total as f64 / 100_000_000.0 * rate * 100.0) as i64;
+        if crate::payment_links::record_campaign_donation(
             pool,
             link_id,
             txid,
@@ -184,22 +166,10 @@ pub(super) async fn apply_campaign_totals(
             cents,
             &campaign.currency,
         )
-        .await
+        .await?
         {
-            Ok(true) => {
-                tracing::info!(
-                    link_id,
-                    txid,
-                    zatoshis = zat_total,
-                    fiat_cents = cents,
-                    currency = %campaign.currency,
-                    "Direct donation attributed to campaign"
-                );
-            }
-            Ok(false) => {}
-            Err(e) => {
-                tracing::error!(link_id, error = %e, "Failed to record direct campaign donation");
-            }
+            tracing::info!(link_id, "Direct donation attributed to campaign");
         }
     }
+    Ok(())
 }
