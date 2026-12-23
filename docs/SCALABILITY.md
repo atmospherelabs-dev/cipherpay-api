@@ -37,7 +37,7 @@ This makes the core scan loop `O(transactions × merchants)` — the computation
          │ HTTP polling
          ▼
 ┌────────────────────┐
-│ CipherScan + zcashd│
+│ ZecBlock API       │
 │ (blockchain data)  │
 └────────────────────┘
 ```
@@ -51,7 +51,7 @@ This makes the core scan loop `O(transactions × merchants)` — the computation
 | 100       | 15                | 1,500             | 7.5s            | Tight  |
 | 500       | 15                | 7,500             | 37s             | Broken |
 
-Zcash's low shielded transaction volume (~5-30 txs/block, 75s block time) is our biggest asset.
+Zcash's low shielded transaction volume (~5-30 txs/block, 25s block time) is our biggest asset.
 
 ---
 
@@ -122,8 +122,8 @@ These fixes stay on the same server, same SQLite, same process. They raise the c
 **Why:** The API (stateless HTTP) can scale horizontally. The scanner (stateful, exactly-one) cannot.
 **Setup:** API instances behind nginx/caddy, single scanner process, shared PostgreSQL.
 
-#### 4.2 Push Model from CipherScan
-**Why:** Eliminates polling overhead. CipherScan pushes new raw txs via WebSocket/SSE.
+#### 4.2 Push Model from ZecBlock
+**Why:** Eliminates polling overhead. ZecBlock pushes new raw txs via WebSocket/SSE.
 **Benefit:** Lower latency, less wasted work fetching unchanged mempool state.
 
 #### 4.3 Sharded Decryption Workers

@@ -2,11 +2,11 @@
 
 **Shielded Zcash payment gateway.** Accept private ZEC payments on any website — like Stripe, but for Zcash.
 
-Built on [CipherScan](https://cipherscan.app) APIs. No full node required.
+Built on the [ZecBlock](https://zecblock.com) API. No full node required.
 
 ## Features
 
-- **Shielded payments** — Orchard + Sapling trial decryption
+- **Shielded payments** — trial decryption of Orchard and Ironwood outputs with the merchant's viewing key. Sapling and transparent payments are not detected
 - **Mempool detection** — payments detected in ~5 seconds, confirmed after 1 block
 - **Multi-currency pricing** — prices in EUR, USD, BRL, GBP with real-time ZEC conversion
 - **Products & prices** — Stripe-like product catalog with multiple price points per product
@@ -15,17 +15,17 @@ Built on [CipherScan](https://cipherscan.app) APIs. No full node required.
 - **Buy links** — direct product purchase via slug-based URLs (`/buy/my-product`)
 - **HTTP 402 (x402)** — machine-to-machine payment verification
 - **REST API** — invoices, products, prices, subscriptions, SSE streaming
-- **HMAC-signed webhooks** — `invoice.confirmed`, `invoice.expired`, `invoice.cancelled`
+- **HMAC-signed webhooks** — `detected`, `underpaid`, `confirmed`, `expired`, `refunded`, plus subscription events
 - **Usage-based billing** — 1% fee on confirmed payments, settled in ZEC
 - **Auto-purge** — customer data purged after configurable period (default 30 days)
 - **Account recovery** — encrypted recovery emails via Resend
-- **Self-hostable** — single binary, SQLite, no external dependencies beyond CipherScan
+- **Self-hostable** — single binary, SQLite, no external dependencies beyond the ZecBlock API
 
 ## Architecture
 
 ```
 ┌──────────────┐         ┌──────────────┐         ┌──────────────┐
-│  Your Store  │──API───▶│  CipherPay   │──API───▶│  CipherScan  │
+│  Your Store  │──API───▶│  CipherPay   │──API───▶│   ZecBlock   │
 │  (frontend)  │         │   (this)     │◀──poll──│  (blockchain) │
 └──────────────┘         └──────────────┘         └──────────────┘
                                │                        ▲
@@ -62,15 +62,20 @@ Returns `api_key` and `dashboard_token` — save these, they're shown only once.
 ### Create a Product with Prices
 
 ```bash
-# Create product
+# Sign in with the dashboard token
+curl -c cookies.txt -X POST http://localhost:3080/api/auth/session \
+  -H "Content-Type: application/json" \
+  -d '{"token": "<dashboard_token>"}'
+
+# Create product (needs a dashboard session, not an API key)
 curl -X POST http://localhost:3080/api/products \
-  -H "Authorization: Bearer <api_key>" \
+  -b cookies.txt \
   -H "Content-Type: application/json" \
   -d '{"name": "T-Shirt", "slug": "t-shirt"}'
 
 # Add a price
 curl -X POST http://localhost:3080/api/prices \
-  -H "Authorization: Bearer <api_key>" \
+  -b cookies.txt \
   -H "Content-Type: application/json" \
   -d '{"product_id": "<product_id>", "unit_amount": 29.99, "currency": "USD"}'
 ```
@@ -104,9 +109,13 @@ Configure your webhook URL in the dashboard. CipherPay sends POST requests signe
 
 | Event | When |
 |-------|------|
-| `invoice.confirmed` | Payment confirmed (1 block) |
-| `invoice.expired` | Invoice timed out |
-| `invoice.cancelled` | Invoice cancelled |
+| `detected` | Payment seen in the mempool, not confirmed yet |
+| `underpaid` | Less than the invoice amount received |
+| `confirmed` | Payment confirmed (1 block, about 25 seconds). Fulfil on this event |
+| `expired` | Invoice timed out or was cancelled |
+| `refunded` | Merchant recorded a refund |
+
+Subscription and ticket events are listed in the [webhook docs](https://cipherpay.app/docs).
 
 Headers: `X-CipherPay-Signature`, `X-CipherPay-Timestamp`
 
@@ -129,17 +138,17 @@ Signature = HMAC-SHA256(`timestamp.body`, `webhook_secret`)
 | `POST` | `/api/auth/recover` | — | Request recovery email |
 | `POST` | `/api/auth/recover/confirm` | — | Confirm recovery |
 | **Products** | | | |
-| `POST` | `/api/products` | API key | Create product |
+| `POST` | `/api/products` | Session | Create product |
 | `GET` | `/api/products` | API key | List products |
-| `PATCH` | `/api/products/{id}` | API key | Update product |
-| `DELETE` | `/api/products/{id}` | API key | Deactivate product |
+| `PATCH` | `/api/products/{id}` | Session | Update product |
+| `DELETE` | `/api/products/{id}` | Session | Deactivate product |
 | `GET` | `/api/products/{id}/public` | — | Public product info (supports slug lookup) |
 | **Prices** | | | |
-| `POST` | `/api/prices` | API key | Create price |
-| `PATCH` | `/api/prices/{id}` | API key | Update price |
-| `DELETE` | `/api/prices/{id}` | API key | Deactivate price |
+| `POST` | `/api/prices` | Session | Create price |
+| `PATCH` | `/api/prices/{id}` | Session | Update price |
+| `DELETE` | `/api/prices/{id}` | Session | Deactivate price |
 | `GET` | `/api/prices/{id}/public` | — | Public price info |
-| `GET` | `/api/products/{id}/prices` | API key | List prices for product |
+| `GET` | `/api/products/{id}/prices` | Session | List prices for product |
 | **Invoices** | | | |
 | `POST` | `/api/invoices` | API key | Create invoice |
 | `POST` | `/api/checkout` | — | Create invoice from product/price |
@@ -196,7 +205,7 @@ src/
 │   └── mod.rs                 # Usage fee calculation + settlement
 ├── invoices/
 │   ├── mod.rs                 # Invoice logic, expiry, purge
-│   ├── matching.rs            # Memo-to-invoice matching
+│   ├── matching.rs            # Payment-to-invoice matching
 │   └── pricing.rs             # Price feed + ZEC conversion cache
 ├── merchants/
 │   └── mod.rs                 # Merchant data access
@@ -208,7 +217,7 @@ src/
 │   ├── mod.rs                 # Mempool + block polling loop
 │   ├── mempool.rs             # Mempool tx fetching
 │   ├── blocks.rs              # Block scanning
-│   └── decrypt.rs             # Orchard trial decryption
+│   └── decrypt.rs             # Orchard and Ironwood trial decryption
 ├── subscriptions/
 │   └── mod.rs                 # Recurring billing logic
 └── webhooks/
@@ -222,17 +231,17 @@ See [`.env.example`](.env.example) for all options. Key settings:
 | Variable | Description |
 |----------|-------------|
 | `DATABASE_URL` | SQLite path (default: `sqlite:cipherpay.db`) |
-| `CIPHERSCAN_API_URL` | CipherScan API endpoint |
+| `ZECBLOCK_API_URL` | ZecBlock API endpoint (default: the public API for `NETWORK`). `CIPHERSCAN_API_URL` still works |
 | `NETWORK` | `testnet` or `mainnet` |
 | `ENCRYPTION_KEY` | 32-byte hex key for UFVK encryption at rest |
-| `RESEND_API_KEY` | Resend API key for recovery emails |
-| `RESEND_FROM` | Sender email address |
+| `SMTP_PASS` | Resend API key for recovery emails |
+| `SMTP_FROM` | Sender email address |
 | `MEMPOOL_POLL_INTERVAL_SECS` | How often to scan mempool (default: 5s) |
 | `BLOCK_POLL_INTERVAL_SECS` | How often to scan blocks (default: 15s) |
 | `INVOICE_EXPIRY_MINUTES` | Invoice TTL (default: 30min) |
 | `DATA_PURGE_DAYS` | Days before customer data is purged (default: 30) |
-| `BILLING_FEE_RATE` | Fee rate on confirmed payments (default: 0.01 = 1%) |
-| `BILLING_FEE_ADDRESS` | Zcash address for fee settlement |
+| `FEE_RATE` | Fee rate on confirmed payments (default: 0.01 = 1%) |
+| `FEE_ADDRESS` | Zcash address for fee settlement |
 
 ## Deployment
 
@@ -251,7 +260,7 @@ See the companion frontend at [cipherpay-web](https://github.com/atmospherelabs-
 
 - **[CipherPay Web](https://github.com/atmospherelabs-dev/cipherpay-web)** — Next.js frontend
 - **[CipherPay Shopify](https://github.com/atmospherelabs-dev/cipherpay-shopify)** — Shopify integration
-- **[CipherScan](https://cipherscan.app)** — Zcash blockchain explorer
+- **[ZecBlock](https://zecblock.com)** — Zcash blockchain explorer
 
 ## License
 
