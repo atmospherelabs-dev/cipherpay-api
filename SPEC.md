@@ -9,13 +9,13 @@
 
 ## Overview
 
-CipherPay is a standalone Rust microservice for accepting shielded Zcash payments. It uses CipherScan's existing APIs as its blockchain data source, performs trial decryption with merchant viewing keys, matches payments to invoices via memo fields, and exposes a REST API + embeddable checkout widget.
+CipherPay is a standalone Rust microservice for accepting shielded Zcash payments. It uses the ZecBlock API as its blockchain data source, performs trial decryption with merchant viewing keys, matches payments to invoices via memo fields, and exposes a REST API + embeddable checkout widget.
 
 ### Key Differentiators
 
-- **Orchard + Sapling from day one** (BTCPay's Zcash plugin only supports Sapling)
-- **Mempool detection** for near-instant payment feedback (~5s vs ~75s+ for competitors)
-- **No extra infrastructure** -- uses CipherScan APIs, no Zebra node needed
+- **Orchard and Ironwood** outputs are detected; Sapling and transparent payments are not
+- **Mempool detection** for near-instant payment feedback (~5s, before the ~25s block)
+- **No extra infrastructure** -- uses the ZecBlock API, no Zebra node needed
 - **Embeddable widget** -- drop-in JS for any website, not just WooCommerce
 - **Privacy-first** -- no buyer PII stored, pure payment processor
 
@@ -24,7 +24,7 @@ CipherPay is a standalone Rust microservice for accepting shielded Zcash payment
 ## Architecture
 
 ```
-CipherScan (existing)          CipherPay (this service)
+ZecBlock (existing)            CipherPay (this service)
 ┌─────────────────────┐        ┌──────────────────────────┐
 │  Zebra Node         │        │  Scanner                 │
 │  Lightwalletd       │◄──────►│  ├── Mempool poller (5s) │
@@ -166,9 +166,9 @@ Drop this into any HTML page:
 ```html
 <div id="cipherpay"
      data-invoice-id="your-invoice-uuid"
-     data-api="https://pay.cipherscan.app">
+     data-api="https://api.cipherpay.app">
 </div>
-<script src="https://pay.cipherscan.app/widget/cipherpay.js"></script>
+<script src="https://api.cipherpay.app/widget/cipherpay.js"></script>
 ```
 
 The widget:
@@ -176,7 +176,7 @@ The widget:
 - Polls for payment status every 5 seconds
 - Shows real-time status transitions: Waiting → Detected → Confirmed
 - Auto-expires when the invoice timer runs out
-- Styled in CipherScan's dark monospace aesthetic
+- Styled in a dark monospace aesthetic
 
 ---
 
@@ -184,9 +184,9 @@ The widget:
 
 1. **Invoice created** -- merchant calls `POST /api/invoices`, gets memo code
 2. **Buyer sends ZEC** -- includes the memo code in the shielded memo field
-3. **Mempool detection (~5s)** -- scanner polls CipherScan's mempool API, fetches raw tx hex for new txids, trial-decrypts with merchant UFVK, matches memo to pending invoice
+3. **Mempool detection (~5s)** -- scanner polls ZecBlock's mempool API, fetches raw tx hex for new txids, trial-decrypts with merchant UFVK, matches memo to pending invoice
 4. **Status: detected** -- invoice updated, webhook fired, widget shows "Payment detected!"
-5. **Block confirmation (~75s)** -- scanner checks if the detected txid is now in a block
+5. **Block confirmation (~25s)** -- scanner checks if the detected txid is now in a block
 6. **Status: confirmed** -- invoice updated, webhook fired, widget shows "Confirmed!"
 
 ---
@@ -258,7 +258,7 @@ cargo run
 | Variable | Default | Description |
 |----------|---------|-------------|
 | DATABASE_URL | postgres://...localhost:5433/cipherpay | PostgreSQL connection |
-| CIPHERSCAN_API_URL | https://api.testnet.cipherscan.app | CipherScan API endpoint |
+| ZECBLOCK_API_URL | https://api.testnet.zecblock.com | ZecBlock API endpoint |
 | NETWORK | testnet | testnet or mainnet |
 | API_HOST | 127.0.0.1 | Bind address |
 | API_PORT | 3080 | Bind port |
@@ -305,19 +305,14 @@ CipherPay fires HTTP POST requests to the merchant's `webhook_url` on status cha
 
 The scanner performs trial decryption on shielded transaction outputs:
 
-1. Fetch raw transaction hex from CipherScan API
+1. Fetch raw transaction hex from the ZecBlock API
 2. Parse the transaction using `zcash_primitives::transaction::Transaction`
-3. For **Orchard** outputs (V5 transactions):
+3. For **Orchard and Ironwood** outputs (one Orchard key covers both):
    - Extract `OrchardBundle` from the transaction
    - Derive `IncomingViewingKey` from the merchant's UFVK
    - For each action, attempt `orchard::note_encryption::try_note_decryption()`
    - On success, extract the 512-byte memo field
-4. For **Sapling** outputs (V4/V5 transactions):
-   - Extract `SaplingBundle` from the transaction
-   - Derive Sapling IVK from the UFVK
-   - For each output, attempt `sapling_crypto::note_encryption::try_sapling_note_decryption()`
-   - On success, extract the memo field
-5. Parse memo bytes as UTF-8, match against pending invoice memo codes
+4. Match the receiving address to an invoice; the memo is only used for old invoices without their own address
 
 ### Performance
 
