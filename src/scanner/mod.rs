@@ -627,6 +627,10 @@ async fn scan_blocks(
     let current_height = blocks::get_chain_height(http, &config.cipherscan_api_url).await?;
     metrics::global().set_chain_tip(current_height);
 
+    // Read again after the tip: an invoice created since the first read could be paid in
+    // a block at or below it, and those blocks are not visited again.
+    let pending = invoices::get_pending_invoices(pool).await?;
+
     let persisted_start = {
         let last = last_height.read().await;
         match *last {
@@ -760,17 +764,8 @@ async fn scan_blocks(
 
             for (invoice_id, (invoice, tx_total)) in &invoice_totals {
         if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid).await? { continue; }
-                let dust_min = std::cmp::max(
-                    (invoice.price_zatoshis as f64 * decrypt::DUST_THRESHOLD_FRACTION) as i64,
-                    decrypt::DUST_THRESHOLD_MIN_ZATOSHIS,
-                );
-                if *tx_total < dust_min && *tx_total < invoice.price_zatoshis {
-                    tracing::debug!(
-                        invoice_id,
-                        tx_total,
-                        dust_min,
-                        "Ignoring dust payment in block"
-                    );
+                if invoice_detection::is_dust(pool, invoice, txid, *tx_total).await? {
+                    tracing::debug!(invoice_id, tx_total, "Ignoring dust payment in block");
                     continue;
                 }
 
@@ -1479,6 +1474,15 @@ mod nu7_block_scan_tests {
 
     /// Explorer stub serving testnet block 4,465,026 (the NU7 activation block).
     async fn explorer() -> String {
+        explorer_with(None, Default::default()).await
+    }
+
+    /// Same stub. Records each requested path; when `create_on_tip` is set, invoice
+    /// "late" is created just before the chain tip is returned.
+    async fn explorer_with(
+        create_on_tip: Option<SqlitePool>,
+        requested: Arc<RwLock<Vec<String>>>,
+    ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -1499,8 +1503,13 @@ mod nu7_block_scan_tests {
                     .unwrap_or("")
                     .to_string();
                 let path = line.split(' ').nth(1).unwrap_or("");
+                requested.write().await.push(path.to_string());
                 let data = match path {
+                    "/v1/transactions/paid" => serde_json::json!({"confirmations": 1}),
                     "/v1/network/blockchain-info" => {
+                        if let Some(pool) = &create_on_tip {
+                            crate::repair_tests::invoice(pool, "late", "m").await;
+                        }
                         serde_json::json!({"blocks": ACTIVATION_HEIGHT})
                     }
                     "/v1/blocks/4465026" => serde_json::json!({
@@ -1618,5 +1627,107 @@ mod nu7_block_scan_tests {
         assert_eq!(persisted.as_deref(), Some("4465026"));
         let invoice = invoices::get_invoice(&pool, "inv").await.unwrap().unwrap();
         assert_eq!(invoice.status, "pending");
+    }
+
+    async fn scan(pool: &SqlitePool, api_url: String, last_height: &Arc<RwLock<Option<u64>>>) {
+        let config = config(api_url);
+        let http = reqwest::Client::new();
+        let prices = PriceService::new(&config.coingecko_api_url, 60);
+        let seen: SeenTxids = Arc::new(RwLock::new(HashMap::new()));
+        scan_blocks(&config, pool, &http, &http, &seen, last_height, &mut None, &prices)
+            .await
+            .unwrap();
+    }
+
+    async fn shop() -> SqlitePool {
+        let pool = crate::repair_tests::pool().await;
+        crate::repair_tests::merchant(&pool, "m").await;
+        pool
+    }
+
+    async fn status(pool: &SqlitePool, id: &str) -> (String, i64, String) {
+        let i = invoices::get_invoice(pool, id).await.unwrap().unwrap();
+        (i.status, i.received_zatoshis, i.expires_at)
+    }
+
+    async fn see_payment(pool: &SqlitePool, txid: &str, zatoshis: i64) {
+        let invoice = invoices::get_invoice(pool, "inv").await.unwrap().unwrap();
+        let totals = HashMap::from([("inv".to_string(), (invoice, zatoshis))]);
+        let http = reqwest::Client::new();
+        invoice_detection::apply_mempool_invoice_totals(
+            pool,
+            &http,
+            &config("http://127.0.0.1:9".into()),
+            txid,
+            &totals,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A payment that needs longer than its 30 minute detection window to be mined
+    /// must still confirm once it is.
+    #[tokio::test]
+    async fn detected_invoice_confirms_after_its_expiry_has_passed() {
+        let pool = shop().await;
+        crate::repair_tests::invoice(&pool, "inv", "m").await;
+        invoices::record_payment(&pool, "inv", "paid", 1000).await.unwrap();
+        assert!(invoices::mark_detected(&pool, "inv", "paid", 1000).await.unwrap());
+        sqlx::query("UPDATE invoices SET expires_at = '2020-01-01T00:00:00Z' WHERE id = 'inv'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let tip = Arc::new(RwLock::new(Some(ACTIVATION_HEIGHT)));
+        scan(&pool, explorer().await, &tip).await;
+        assert_eq!(status(&pool, "inv").await.0, "confirmed");
+    }
+
+    #[tokio::test]
+    async fn small_top_up_that_completes_the_invoice_is_accepted() {
+        let pool = shop().await;
+        crate::repair_tests::invoice(&pool, "inv", "m").await;
+        sqlx::query("UPDATE invoices SET price_zatoshis = 10000000 WHERE id = 'inv'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Dust alone never counts.
+        see_payment(&pool, "dust", 60_000).await;
+        assert_eq!(status(&pool, "inv").await.1, 0);
+        see_payment(&pool, "first", 9_900_000).await;
+        assert_eq!(status(&pool, "inv").await.0, "underpaid");
+        // Below the 1% dust floor, but it is what checkout asks the buyer to add.
+        see_payment(&pool, "second", 100_000 - 1).await;
+        let (state, received, _) = status(&pool, "inv").await;
+        assert_eq!((state.as_str(), received), ("detected", 9_999_999));
+    }
+
+    #[tokio::test]
+    async fn seeing_the_same_payment_again_does_not_extend_expiry() {
+        let pool = shop().await;
+        crate::repair_tests::invoice(&pool, "inv", "m").await;
+        sqlx::query("UPDATE invoices SET price_zatoshis = 10000000 WHERE id = 'inv'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        see_payment(&pool, "first", 5_000_000).await;
+        sqlx::query("UPDATE invoices SET expires_at = '2099-01-01T00:00:00Z' WHERE id = 'inv'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        see_payment(&pool, "first", 5_000_000).await;
+        assert_eq!(status(&pool, "inv").await.2, "2099-01-01T00:00:00Z");
+    }
+
+    /// An invoice created while the idle scanner is fetching the tip must have the
+    /// blocks up to that tip scanned, not skipped.
+    #[tokio::test]
+    async fn idle_scanner_does_not_skip_blocks_for_a_just_created_invoice() {
+        let pool = shop().await;
+        let requested: Arc<RwLock<Vec<String>>> = Default::default();
+        let url = explorer_with(Some(pool.clone()), requested.clone()).await;
+        let last_height = Arc::new(RwLock::new(Some(ACTIVATION_HEIGHT - 1)));
+        scan(&pool, url, &last_height).await;
+        assert!(requested.read().await.iter().any(|p| p == "/v1/blocks/4465026"));
+        assert_eq!(*last_height.read().await, Some(ACTIVATION_HEIGHT));
     }
 }
