@@ -234,7 +234,12 @@ pub(super) const INVOICE_FILTER_SQL: &str = concat!(
     "))
      AND (?3 IS NULL OR ?3 = 'billing'
           OR (?3 = 'donation' AND is_donation = 1)
+          OR (?3 IN ('ticket', 'luma') AND EXISTS (SELECT 1 FROM events e
+                   WHERE e.product_id = invoices.product_id AND e.merchant_id = ?1
+                     AND (e.luma_event_id IS NOT NULL) = (?3 = 'luma')))
           OR (?3 IN ('payment', 'recurring') AND is_donation = 0
+              AND NOT EXISTS (SELECT 1 FROM events e
+                   WHERE e.product_id = invoices.product_id AND e.merchant_id = ?1)
               AND (?3 = 'recurring') = EXISTS (SELECT 1 FROM prices p
                    WHERE p.id = invoices.price_id AND p.price_type = 'recurring')))
      AND (?4 IS NULL OR created_at >= ?4)
@@ -248,7 +253,7 @@ pub(super) const INVOICE_FILTER_SQL: &str = concat!(
 pub struct InvoiceFilter {
     /// An invoice status, `paid` (confirmed or refunded) or `attention`.
     pub status: Option<String>,
-    /// `payment`, `donation`, `recurring` or `billing`.
+    /// `payment`, `donation`, `recurring`, `ticket`, `luma` or `billing`.
     #[serde(rename = "type")]
     pub kind: Option<String>,
     pub from: Option<String>,
@@ -1778,6 +1783,18 @@ mod dashboard_tests {
         assert_eq!(ids(&pool, kind("payment"), 25, 0).await, ("gabdef".into(), 6));
         assert_eq!(ids(&pool, kind("recurring"), 25, 0).await, (String::new(), 0));
         assert_eq!(ids(&pool, kind("billing"), 25, 0).await, ("h".into(), 1));
+        assert_eq!(ids(&pool, kind("ticket"), 25, 0).await, (String::new(), 0));
+        for (invoice, luma) in [("a", None), ("b", Some("evt-1"))] {
+            sqlx::query("INSERT INTO products (id, merchant_id, slug, name) VALUES (?1, 'shop', ?1, ?1)")
+                .bind(invoice).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO events (id, merchant_id, product_id, title, luma_event_id) VALUES (?1, 'shop', ?1, ?1, ?2)")
+                .bind(invoice).bind(luma).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE invoices SET product_id = ?1 WHERE id = ?1")
+                .bind(invoice).execute(&pool).await.unwrap();
+        }
+        assert_eq!(ids(&pool, kind("ticket"), 25, 0).await, ("a".into(), 1));
+        assert_eq!(ids(&pool, kind("luma"), 25, 0).await, ("b".into(), 1));
+        assert_eq!(ids(&pool, kind("payment"), 25, 0).await, ("gdef".into(), 4));
         assert_eq!(ids(&pool, q("cp-d"), 25, 0).await, ("d".into(), 1));
         assert_eq!(ids(&pool, q("item b"), 25, 0).await, ("b".into(), 1));
         assert_eq!(ids(&pool, q("%"), 25, 0).await, (String::new(), 0));
