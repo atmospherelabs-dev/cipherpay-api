@@ -88,7 +88,7 @@ Use the hosted testnet API, or run your own copy.
 
 3. Wait for detection:
    - **~5 seconds**: CipherPay detects the tx in the mempool → status becomes `DETECTED`
-   - **~25 seconds**: Transaction gets mined → status becomes `CONFIRMED`
+   - **~75 seconds**: Transaction has 3 confirmations → status becomes `CONFIRMED`
 
 ## How It Works Under the Hood
 
@@ -101,7 +101,7 @@ Buyer sends ZEC → Mempool → CipherPay Scanner polls every 5s
                                     ↓
                     Address matches invoice? → DETECTED!
                                     ↓
-                    Block mined? → CONFIRMED!
+                    3 blocks deep? → CONFIRMED!
 ```
 
 The scanner:
@@ -125,7 +125,7 @@ CoinGecko API may be rate-limited. CipherPay uses the last known rate; without o
 - Check that `api.testnet.zecblock.com` is reachable
 
 ### Transaction detected but not confirmed
-- Testnet blocks mine every ~25 seconds
+- Testnet blocks mine every ~25 seconds, and 3 confirmations are needed by default
 - The block scanner polls every 15 seconds
 - Wait up to 2 minutes for confirmation
 

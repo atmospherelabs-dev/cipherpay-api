@@ -186,7 +186,7 @@ The widget:
 2. **Buyer sends ZEC** -- includes the memo code in the shielded memo field
 3. **Mempool detection (~5s)** -- scanner polls ZecBlock's mempool API, fetches raw tx hex for new txids, trial-decrypts with merchant UFVK, matches memo to pending invoice
 4. **Status: detected** -- invoice updated, webhook fired, widget shows "Payment detected!"
-5. **Block confirmation (~25s)** -- scanner checks if the detected txid is now in a block
+5. **Confirmation (~75s)** -- scanner waits until the detected txid has 3 confirmations
 6. **Status: confirmed** -- invoice updated, webhook fired, widget shows "Confirmed!"
 
 ---

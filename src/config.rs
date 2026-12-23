@@ -64,7 +64,7 @@ impl Config {
                 .unwrap_or_else(|_| "30".into())
                 .parse()?,
             invoice_confirmations: env::var("INVOICE_CONFIRMATIONS")
-                .unwrap_or_else(|_| "1".into())
+                .unwrap_or_else(|_| "3".into())
                 .parse()?,
             data_purge_days: env::var("DATA_PURGE_DAYS")
                 .unwrap_or_else(|_| "30".into())
