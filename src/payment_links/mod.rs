@@ -518,7 +518,7 @@ pub async fn increment_created(pool: &SqlitePool, id: &str) -> anyhow::Result<()
 
 /// Atomically increment total_raised by fiat cents and zatoshis.
 pub async fn increment_raised(
-    pool: &SqlitePool,
+    executor: impl sqlx::SqliteExecutor<'_>,
     id: &str,
     amount_cents: i64,
     zatoshis: i64,
@@ -529,7 +529,7 @@ pub async fn increment_raised(
     .bind(amount_cents)
     .bind(zatoshis)
     .bind(id)
-    .execute(pool)
+    .execute(executor)
     .await?;
     tracing::info!(link_id = %id, amount_cents, zatoshis, "Campaign total_raised incremented");
     Ok(())
@@ -570,8 +570,7 @@ pub async fn get_active_campaign_addresses(pool: &SqlitePool) -> anyhow::Result<
 }
 
 /// Record a direct (off-invoice) donation and atomically increment campaign total.
-/// Uses INSERT OR IGNORE on (txid, link_id) for idempotency — safe to call from
-/// both mempool and block paths without double-counting.
+/// Idempotent on (txid, link_id), so a retried block batch does not count twice.
 pub async fn record_campaign_donation(
     pool: &SqlitePool,
     link_id: &str,
@@ -580,6 +579,7 @@ pub async fn record_campaign_donation(
     fiat_cents: i64,
     currency: &str,
 ) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
     let id = Uuid::new_v4().to_string();
     let result = sqlx::query(
         "INSERT OR IGNORE INTO campaign_donations (id, link_id, txid, zatoshis, fiat_cents, currency)
@@ -591,13 +591,45 @@ pub async fn record_campaign_donation(
     .bind(zatoshis)
     .bind(fiat_cents)
     .bind(currency)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
     if result.rows_affected() > 0 {
-        increment_raised(pool, link_id, fiat_cents, zatoshis).await?;
+        increment_raised(&mut *tx, link_id, fiat_cents, zatoshis).await?;
+        tx.commit().await?;
         Ok(true)
     } else {
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod donation_total_tests {
+    use super::*;
+
+    /// A donation that was recorded but not added to the total would never be added
+    /// later, because the duplicate check skips it.
+    #[tokio::test]
+    async fn donation_is_not_kept_when_the_total_update_fails() {
+        let pool = crate::repair_tests::pool().await;
+        crate::repair_tests::merchant(&pool, "m").await;
+        sqlx::query("INSERT INTO payment_links (id, merchant_id, slug, mode) VALUES ('l', 'm', 'l', 'donation')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TRIGGER fail BEFORE UPDATE ON payment_links BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(record_campaign_donation(&pool, "l", "tx", 500, 10, "USD").await.is_err());
+        sqlx::query("DROP TRIGGER fail").execute(&pool).await.unwrap();
+        assert!(record_campaign_donation(&pool, "l", "tx", 500, 10, "USD").await.unwrap());
+        assert!(!record_campaign_donation(&pool, "l", "tx", 500, 10, "USD").await.unwrap());
+        let raised: (i64, i64) =
+            sqlx::query_as("SELECT total_raised, total_raised_zatoshis FROM payment_links")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(raised, (10, 500));
     }
 }

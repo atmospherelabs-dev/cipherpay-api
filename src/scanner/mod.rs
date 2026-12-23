@@ -82,7 +82,6 @@ pub async fn run(
     let mempool_webhook_http = webhook_http.clone();
     let mempool_seen = seen_txids.clone();
     let mempool_cb = circuit_breaker.clone();
-    let mempool_price_service = price_service.clone();
     let has_ws = ws_rx.is_some();
 
     let mempool_handle = tokio::spawn(async move {
@@ -116,7 +115,7 @@ pub async fn run(
                         Some(push) => {
                             if let Err(e) = process_ws_mempool_tx(
                                 &mempool_config, &mempool_pool, &mempool_http, &mempool_webhook_http,
-                                &push, &mut key_cache, &mempool_price_service,
+                                &push, &mut key_cache,
                             ).await {
                                 tracing::error!(error = %e, txid = %push.txid, "WS mempool tx error");
                             } else {
@@ -135,7 +134,7 @@ pub async fn run(
                         continue;
                     }
                     let mempool_start = Instant::now();
-                    match scan_mempool(&mempool_config, &mempool_pool, &mempool_http, &mempool_webhook_http, &mempool_seen, &mut key_cache, &mempool_price_service).await {
+                    match scan_mempool(&mempool_config, &mempool_pool, &mempool_http, &mempool_webhook_http, &mempool_seen, &mut key_cache).await {
                         Ok(_) => {
                             mempool_cb.record_success();
                             metrics::global().set_last_mempool_scan_ms(mempool_start.elapsed().as_millis() as u64);
@@ -312,7 +311,6 @@ async fn scan_mempool(
     webhook_http: &reqwest::Client,
     seen: &SeenTxids,
     key_cache: &mut Option<KeyCache>,
-    price_service: &PriceService,
 ) -> anyhow::Result<()> {
     let pending = invoices::get_pending_invoices(pool).await?;
     if pending.is_empty() {
@@ -353,17 +351,12 @@ async fn scan_mempool(
 
     let invoice_index = matching::InvoiceIndex::build(&pending);
 
-    let campaign_addresses = crate::payment_links::get_active_campaign_addresses(pool)
-        .await
-        .unwrap_or_default();
-
     for (txid, raw_hex) in &raw_txs {
-        let (invoice_totals, campaign_totals) = invoice_detection::collect_mempool_invoice_totals(
+        let invoice_totals = invoice_detection::collect_mempool_invoice_totals(
             txid,
             raw_hex,
             cached_keys,
             &invoice_index,
-            &campaign_addresses,
             invoice_detection::MempoolSource::Polling,
         )?;
         let detected = invoice_detection::apply_mempool_invoice_totals(
@@ -377,7 +370,6 @@ async fn scan_mempool(
         for invoice_id in &detected {
             try_detect_fee(pool, config, raw_hex, invoice_id, None).await;
         }
-        invoice_detection::apply_campaign_totals(pool, txid, &campaign_totals, price_service).await;
         seen.write().await.insert(txid.clone(), Instant::now());
     }
 
@@ -393,7 +385,6 @@ async fn process_ws_mempool_tx(
     webhook_http: &reqwest::Client,
     push: &ws::MempoolPush,
     key_cache: &mut Option<KeyCache>,
-    price_service: &PriceService,
 ) -> anyhow::Result<()> {
     let pending = invoices::get_pending_invoices(pool).await?;
     if pending.is_empty() {
@@ -409,16 +400,11 @@ async fn process_ws_mempool_tx(
     let cached_keys = refresh_key_cache(key_cache, &merchants, fee_ufvk);
     let invoice_index = matching::InvoiceIndex::build(&pending);
 
-    let campaign_addresses = crate::payment_links::get_active_campaign_addresses(pool)
-        .await
-        .unwrap_or_default();
-
-    let (invoice_totals, campaign_totals) = invoice_detection::collect_mempool_invoice_totals(
+    let invoice_totals = invoice_detection::collect_mempool_invoice_totals(
         &push.txid,
         &push.raw_hex,
         cached_keys,
         &invoice_index,
-        &campaign_addresses,
         invoice_detection::MempoolSource::WebSocket,
     )?;
     let detected = invoice_detection::apply_mempool_invoice_totals(
@@ -432,8 +418,6 @@ async fn process_ws_mempool_tx(
     for invoice_id in &detected {
         try_detect_fee(pool, config, &push.raw_hex, invoice_id, None).await;
     }
-    invoice_detection::apply_campaign_totals(pool, &push.txid, &campaign_totals, price_service)
-        .await;
 
     Ok(())
 }
@@ -538,6 +522,7 @@ async fn scan_blocks(
     price_service: &PriceService,
 ) -> anyhow::Result<()> {
     if config.fee_enabled() {
+        billing::credit_unapplied_receipts(pool).await?;
         let fees: Vec<(String,String)>=sqlx::query_as("SELECT p.invoice_id,p.txid FROM invoice_payments p JOIN invoices i ON i.id=p.invoice_id
             LEFT JOIN direct_fee_checks c ON c.invoice_id=p.invoice_id AND c.txid=p.txid
             WHERE i.status='confirmed' AND (c.next_check IS NULL OR c.next_check<strftime('%s','now'))
@@ -807,7 +792,7 @@ async fn scan_blocks(
             }
 
             invoice_detection::apply_campaign_totals(pool, txid, &campaign_totals, price_service)
-                .await;
+                .await?;
 
             seen.write().await.insert(txid.clone(), Instant::now());
         }
@@ -822,6 +807,28 @@ async fn scan_blocks(
     if let Err(e) = crate::db::set_scanner_state(pool, "last_height", &batch_end.to_string()).await
     {
         tracing::warn!(error = %e, "Failed to persist last_height");
+    }
+    Ok(())
+}
+
+/// Add a donation invoice to its campaign total once; flag and total commit together.
+async fn count_invoice_donation(
+    pool: &SqlitePool,
+    invoice_id: &str,
+    link_id: &str,
+    amount_cents: i64,
+    zatoshis: i64,
+) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    let marked = sqlx::query(
+        "UPDATE invoices SET campaign_counted = 1 WHERE id = ? AND campaign_counted = 0",
+    )
+    .bind(invoice_id)
+    .execute(&mut *tx)
+    .await?;
+    if marked.rows_affected() > 0 {
+        crate::payment_links::increment_raised(&mut *tx, link_id, amount_cents, zatoshis).await?;
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -846,27 +853,10 @@ async fn on_invoice_confirmed(
             } else {
                 (invoice.amount.unwrap_or(invoice.price_eur) * 100.0) as i64
             };
-            // Atomic: set campaign_counted=1 only if still 0 (belt-and-suspenders idempotency)
-            let marked = sqlx::query(
-                "UPDATE invoices SET campaign_counted = 1 WHERE id = ? AND campaign_counted = 0",
-            )
-            .bind(&invoice.id)
-            .execute(pool)
-            .await;
-
-            if let Ok(r) = marked {
-                if r.rows_affected() > 0 {
-                    if let Err(e) = crate::payment_links::increment_raised(
-                        pool,
-                        link_id,
-                        amount_cents,
-                        invoice.received_zatoshis,
-                    )
-                    .await
-                    {
-                        tracing::error!(invoice_id = %invoice.id, error = %e, "Failed to increment campaign total_raised");
-                    }
-                }
+            if let Err(e) =
+                count_invoice_donation(pool, &invoice.id, link_id, amount_cents, invoice.received_zatoshis).await
+            {
+                tracing::error!(invoice_id = %invoice.id, error = %e, "Failed to count donation");
             }
         }
     }
