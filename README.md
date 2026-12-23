@@ -230,6 +230,7 @@ See [`.env.example`](.env.example) for all options. Key settings:
 | `MEMPOOL_POLL_INTERVAL_SECS` | How often to scan mempool (default: 5s) |
 | `BLOCK_POLL_INTERVAL_SECS` | How often to scan blocks (default: 15s) |
 | `INVOICE_EXPIRY_MINUTES` | Invoice TTL (default: 30min) |
+| `INVOICE_CONFIRMATIONS` | Blocks before an invoice is confirmed, 1 to 100 (default: 1, about 25 s each). x402 and sessions always use 1 |
 | `DATA_PURGE_DAYS` | Days before customer data is purged (default: 30) |
 | `BILLING_FEE_RATE` | Fee rate on confirmed payments (default: 0.01 = 1%) |
 | `BILLING_FEE_ADDRESS` | Zcash address for fee settlement |
