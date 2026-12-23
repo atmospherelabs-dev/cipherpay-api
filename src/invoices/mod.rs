@@ -382,14 +382,16 @@ pub async fn record_payment(
     .fetch_one(pool)
     .await?;
 
-    let new_expires = (crate::timefmt::now() + Duration::minutes(10))
-        .format_z();
+    // Only a new payment buys more time. The same transaction is seen repeatedly
+    // (WebSocket, mempool polling, block scan).
+    let new_expires = (result.rows_affected() > 0)
+        .then(|| (crate::timefmt::now() + Duration::minutes(10)).format_z());
     sqlx::query(
-        "UPDATE invoices SET received_zatoshis = ?, expires_at = ?
+        "UPDATE invoices SET received_zatoshis = ?, expires_at = COALESCE(?, expires_at)
          WHERE id = ? AND status IN ('pending', 'underpaid')",
     )
     .bind(total)
-    .bind(&new_expires)
+    .bind(new_expires)
     .bind(invoice_id)
     .execute(pool)
     .await?;

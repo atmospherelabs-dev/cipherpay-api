@@ -63,6 +63,31 @@ pub(super) fn collect_mempool_invoice_totals(
     Ok((invoice_totals, campaign_totals))
 }
 
+/// Tiny payments are ignored so they cannot keep an invoice alive, unless they complete
+/// it: the remainder checkout asks for can be smaller than the dust floor.
+pub(super) async fn is_dust(
+    pool: &SqlitePool,
+    invoice: &invoices::Invoice,
+    txid: &str,
+    tx_total: i64,
+) -> anyhow::Result<bool> {
+    let dust_min = std::cmp::max(
+        (invoice.price_zatoshis as f64 * super::decrypt::DUST_THRESHOLD_FRACTION) as i64,
+        super::decrypt::DUST_THRESHOLD_MIN_ZATOSHIS,
+    );
+    if tx_total >= dust_min || tx_total >= invoice.price_zatoshis {
+        return Ok(false);
+    }
+    let received: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(zatoshis), 0) FROM invoice_payments WHERE invoice_id = ? AND txid != ?",
+    )
+    .bind(&invoice.id)
+    .bind(txid)
+    .fetch_one(pool)
+    .await?;
+    Ok(received + tx_total < invoice.minimum_payment_zatoshis())
+}
+
 /// Returns list of invoice IDs that were newly marked as detected (for fee scanning).
 pub(super) async fn apply_mempool_invoice_totals(
     pool: &SqlitePool,
@@ -75,12 +100,8 @@ pub(super) async fn apply_mempool_invoice_totals(
 
     for (invoice_id, (invoice, tx_total)) in invoice_totals {
         if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid).await? { continue; }
-        let dust_min = std::cmp::max(
-            (invoice.price_zatoshis as f64 * super::decrypt::DUST_THRESHOLD_FRACTION) as i64,
-            super::decrypt::DUST_THRESHOLD_MIN_ZATOSHIS,
-        );
-        if *tx_total < dust_min && *tx_total < invoice.price_zatoshis {
-            tracing::debug!(invoice_id, tx_total, dust_min, "Ignoring dust payment");
+        if is_dust(pool, invoice, txid, *tx_total).await? {
+            tracing::debug!(invoice_id, tx_total, "Ignoring dust payment");
             continue;
         }
 
