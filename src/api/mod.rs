@@ -112,6 +112,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
                     .route("/me/referral", web::post().to(crate::referrals::apply))
                     .route("/me", web::patch().to(auth::update_me))
                     .route("/me/invoices", web::get().to(auth::my_invoices))
+                    .route("/me/invoices/{id}", web::get().to(auth::my_invoice))
                     .route(
                         "/me/regenerate-api-key",
                         web::post().to(auth::regenerate_api_key),
