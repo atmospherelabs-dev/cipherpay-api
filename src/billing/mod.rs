@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 
-pub use fee_ledger::{create_fee_entry, get_effective_fee_rate, record_direct_receipt};
+pub use fee_ledger::{create_fee_entry, credit_unapplied_receipts, get_effective_fee_rate, record_direct_receipt};
 pub use status::get_merchant_billing_status;
 pub use types::{BillingCycle, BillingSummary, MIN_SETTLEMENT_ZATOSHIS};
 

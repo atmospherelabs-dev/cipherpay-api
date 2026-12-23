@@ -82,7 +82,6 @@ pub async fn run(
     let mempool_webhook_http = webhook_http.clone();
     let mempool_seen = seen_txids.clone();
     let mempool_cb = circuit_breaker.clone();
-    let mempool_price_service = price_service.clone();
     let has_ws = ws_rx.is_some();
 
     let mempool_handle = tokio::spawn(async move {
@@ -116,7 +115,7 @@ pub async fn run(
                         Some(push) => {
                             if let Err(e) = process_ws_mempool_tx(
                                 &mempool_config, &mempool_pool, &mempool_http, &mempool_webhook_http,
-                                &push, &mut key_cache, &mempool_price_service,
+                                &push, &mut key_cache,
                             ).await {
                                 tracing::error!(error = %e, txid = %push.txid, "WS mempool tx error");
                             } else {
@@ -135,7 +134,7 @@ pub async fn run(
                         continue;
                     }
                     let mempool_start = Instant::now();
-                    match scan_mempool(&mempool_config, &mempool_pool, &mempool_http, &mempool_webhook_http, &mempool_seen, &mut key_cache, &mempool_price_service).await {
+                    match scan_mempool(&mempool_config, &mempool_pool, &mempool_http, &mempool_webhook_http, &mempool_seen, &mut key_cache).await {
                         Ok(_) => {
                             mempool_cb.record_success();
                             metrics::global().set_last_mempool_scan_ms(mempool_start.elapsed().as_millis() as u64);
@@ -312,7 +311,6 @@ async fn scan_mempool(
     webhook_http: &reqwest::Client,
     seen: &SeenTxids,
     key_cache: &mut Option<KeyCache>,
-    price_service: &PriceService,
 ) -> anyhow::Result<()> {
     let pending = invoices::get_pending_invoices(pool).await?;
     if pending.is_empty() {
@@ -353,17 +351,12 @@ async fn scan_mempool(
 
     let invoice_index = matching::InvoiceIndex::build(&pending);
 
-    let campaign_addresses = crate::payment_links::get_active_campaign_addresses(pool)
-        .await
-        .unwrap_or_default();
-
     for (txid, raw_hex) in &raw_txs {
-        let (invoice_totals, campaign_totals) = invoice_detection::collect_mempool_invoice_totals(
+        let invoice_totals = invoice_detection::collect_mempool_invoice_totals(
             txid,
             raw_hex,
             cached_keys,
             &invoice_index,
-            &campaign_addresses,
             invoice_detection::MempoolSource::Polling,
         )?;
         let detected = invoice_detection::apply_mempool_invoice_totals(
@@ -377,7 +370,6 @@ async fn scan_mempool(
         for invoice_id in &detected {
             try_detect_fee(pool, config, raw_hex, invoice_id, None).await;
         }
-        invoice_detection::apply_campaign_totals(pool, txid, &campaign_totals, price_service).await;
         seen.write().await.insert(txid.clone(), Instant::now());
     }
 
@@ -393,7 +385,6 @@ async fn process_ws_mempool_tx(
     webhook_http: &reqwest::Client,
     push: &ws::MempoolPush,
     key_cache: &mut Option<KeyCache>,
-    price_service: &PriceService,
 ) -> anyhow::Result<()> {
     let pending = invoices::get_pending_invoices(pool).await?;
     if pending.is_empty() {
@@ -409,16 +400,11 @@ async fn process_ws_mempool_tx(
     let cached_keys = refresh_key_cache(key_cache, &merchants, fee_ufvk);
     let invoice_index = matching::InvoiceIndex::build(&pending);
 
-    let campaign_addresses = crate::payment_links::get_active_campaign_addresses(pool)
-        .await
-        .unwrap_or_default();
-
-    let (invoice_totals, campaign_totals) = invoice_detection::collect_mempool_invoice_totals(
+    let invoice_totals = invoice_detection::collect_mempool_invoice_totals(
         &push.txid,
         &push.raw_hex,
         cached_keys,
         &invoice_index,
-        &campaign_addresses,
         invoice_detection::MempoolSource::WebSocket,
     )?;
     let detected = invoice_detection::apply_mempool_invoice_totals(
@@ -432,8 +418,6 @@ async fn process_ws_mempool_tx(
     for invoice_id in &detected {
         try_detect_fee(pool, config, &push.raw_hex, invoice_id, None).await;
     }
-    invoice_detection::apply_campaign_totals(pool, &push.txid, &campaign_totals, price_service)
-        .await;
 
     Ok(())
 }
@@ -539,6 +523,7 @@ async fn scan_blocks(
     price_service: &PriceService,
 ) -> anyhow::Result<()> {
     if config.fee_enabled() {
+        billing::credit_unapplied_receipts(pool).await?;
         let fees: Vec<(String,String)>=sqlx::query_as("SELECT p.invoice_id,p.txid FROM invoice_payments p JOIN invoices i ON i.id=p.invoice_id
             LEFT JOIN direct_fee_checks c ON c.invoice_id=p.invoice_id AND c.txid=p.txid
             WHERE i.status='confirmed' AND (c.next_check IS NULL OR c.next_check<strftime('%s','now'))
@@ -633,6 +618,10 @@ async fn scan_blocks(
     // Always track chain height so the scanner never falls behind during idle periods
     let current_height = blocks::get_chain_height(http, &config.cipherscan_api_url).await?;
     metrics::global().set_chain_tip(current_height);
+
+    // Read again after the tip: an invoice created since the first read could be paid in
+    // a block at or below it, and those blocks are not visited again.
+    let pending = invoices::get_pending_invoices(pool).await?;
 
     let persisted_start = {
         let last = last_height.read().await;
@@ -767,17 +756,8 @@ async fn scan_blocks(
 
             for (invoice_id, (invoice, tx_total)) in &invoice_totals {
         if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid).await? { continue; }
-                let dust_min = std::cmp::max(
-                    (invoice.price_zatoshis as f64 * decrypt::DUST_THRESHOLD_FRACTION) as i64,
-                    decrypt::DUST_THRESHOLD_MIN_ZATOSHIS,
-                );
-                if *tx_total < dust_min && *tx_total < invoice.price_zatoshis {
-                    tracing::debug!(
-                        invoice_id,
-                        tx_total,
-                        dust_min,
-                        "Ignoring dust payment in block"
-                    );
+                if invoice_detection::is_dust(pool, invoice, txid, *tx_total).await? {
+                    tracing::debug!(invoice_id, tx_total, "Ignoring dust payment in block");
                     continue;
                 }
 
@@ -814,7 +794,7 @@ async fn scan_blocks(
             }
 
             invoice_detection::apply_campaign_totals(pool, txid, &campaign_totals, price_service)
-                .await;
+                .await?;
 
             seen.write().await.insert(txid.clone(), Instant::now());
         }
@@ -829,6 +809,28 @@ async fn scan_blocks(
     if let Err(e) = crate::db::set_scanner_state(pool, "last_height", &batch_end.to_string()).await
     {
         tracing::warn!(error = %e, "Failed to persist last_height");
+    }
+    Ok(())
+}
+
+/// Add a donation invoice to its campaign total once; flag and total commit together.
+async fn count_invoice_donation(
+    pool: &SqlitePool,
+    invoice_id: &str,
+    link_id: &str,
+    amount_cents: i64,
+    zatoshis: i64,
+) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    let marked = sqlx::query(
+        "UPDATE invoices SET campaign_counted = 1 WHERE id = ? AND campaign_counted = 0",
+    )
+    .bind(invoice_id)
+    .execute(&mut *tx)
+    .await?;
+    if marked.rows_affected() > 0 {
+        crate::payment_links::increment_raised(&mut *tx, link_id, amount_cents, zatoshis).await?;
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -853,27 +855,10 @@ async fn on_invoice_confirmed(
             } else {
                 (invoice.amount.unwrap_or(invoice.price_eur) * 100.0) as i64
             };
-            // Atomic: set campaign_counted=1 only if still 0 (belt-and-suspenders idempotency)
-            let marked = sqlx::query(
-                "UPDATE invoices SET campaign_counted = 1 WHERE id = ? AND campaign_counted = 0",
-            )
-            .bind(&invoice.id)
-            .execute(pool)
-            .await;
-
-            if let Ok(r) = marked {
-                if r.rows_affected() > 0 {
-                    if let Err(e) = crate::payment_links::increment_raised(
-                        pool,
-                        link_id,
-                        amount_cents,
-                        invoice.received_zatoshis,
-                    )
-                    .await
-                    {
-                        tracing::error!(invoice_id = %invoice.id, error = %e, "Failed to increment campaign total_raised");
-                    }
-                }
+            if let Err(e) =
+                count_invoice_donation(pool, &invoice.id, link_id, amount_cents, invoice.received_zatoshis).await
+            {
+                tracing::error!(invoice_id = %invoice.id, error = %e, "Failed to count donation");
             }
         }
     }
@@ -1486,6 +1471,15 @@ mod nu7_block_scan_tests {
 
     /// Explorer stub serving testnet block 4,465,026 (the NU7 activation block).
     async fn explorer() -> String {
+        explorer_with(None, Default::default()).await
+    }
+
+    /// Same stub. Records each requested path; when `create_on_tip` is set, invoice
+    /// "late" is created just before the chain tip is returned.
+    async fn explorer_with(
+        create_on_tip: Option<SqlitePool>,
+        requested: Arc<RwLock<Vec<String>>>,
+    ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -1506,8 +1500,13 @@ mod nu7_block_scan_tests {
                     .unwrap_or("")
                     .to_string();
                 let path = line.split(' ').nth(1).unwrap_or("");
+                requested.write().await.push(path.to_string());
                 let data = match path {
+                    "/v1/transactions/paid" => serde_json::json!({"confirmations": 1}),
                     "/v1/network/blockchain-info" => {
+                        if let Some(pool) = &create_on_tip {
+                            crate::repair_tests::invoice(pool, "late", "m").await;
+                        }
                         serde_json::json!({"blocks": ACTIVATION_HEIGHT})
                     }
                     "/v1/blocks/4465026" => serde_json::json!({
@@ -1626,5 +1625,107 @@ mod nu7_block_scan_tests {
         assert_eq!(persisted.as_deref(), Some("4465026"));
         let invoice = invoices::get_invoice(&pool, "inv").await.unwrap().unwrap();
         assert_eq!(invoice.status, "pending");
+    }
+
+    async fn scan(pool: &SqlitePool, api_url: String, last_height: &Arc<RwLock<Option<u64>>>) {
+        let config = config(api_url);
+        let http = reqwest::Client::new();
+        let prices = PriceService::new(&config.coingecko_api_url, 60);
+        let seen: SeenTxids = Arc::new(RwLock::new(HashMap::new()));
+        scan_blocks(&config, pool, &http, &http, &seen, last_height, &mut None, &prices)
+            .await
+            .unwrap();
+    }
+
+    async fn shop() -> SqlitePool {
+        let pool = crate::repair_tests::pool().await;
+        crate::repair_tests::merchant(&pool, "m").await;
+        pool
+    }
+
+    async fn status(pool: &SqlitePool, id: &str) -> (String, i64, String) {
+        let i = invoices::get_invoice(pool, id).await.unwrap().unwrap();
+        (i.status, i.received_zatoshis, i.expires_at)
+    }
+
+    async fn see_payment(pool: &SqlitePool, txid: &str, zatoshis: i64) {
+        let invoice = invoices::get_invoice(pool, "inv").await.unwrap().unwrap();
+        let totals = HashMap::from([("inv".to_string(), (invoice, zatoshis))]);
+        let http = reqwest::Client::new();
+        invoice_detection::apply_mempool_invoice_totals(
+            pool,
+            &http,
+            &config("http://127.0.0.1:9".into()),
+            txid,
+            &totals,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A payment that needs longer than its 30 minute detection window to be mined
+    /// must still confirm once it is.
+    #[tokio::test]
+    async fn detected_invoice_confirms_after_its_expiry_has_passed() {
+        let pool = shop().await;
+        crate::repair_tests::invoice(&pool, "inv", "m").await;
+        invoices::record_payment(&pool, "inv", "paid", 1000).await.unwrap();
+        assert!(invoices::mark_detected(&pool, "inv", "paid", 1000).await.unwrap());
+        sqlx::query("UPDATE invoices SET expires_at = '2020-01-01T00:00:00Z' WHERE id = 'inv'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let tip = Arc::new(RwLock::new(Some(ACTIVATION_HEIGHT)));
+        scan(&pool, explorer().await, &tip).await;
+        assert_eq!(status(&pool, "inv").await.0, "confirmed");
+    }
+
+    #[tokio::test]
+    async fn small_top_up_that_completes_the_invoice_is_accepted() {
+        let pool = shop().await;
+        crate::repair_tests::invoice(&pool, "inv", "m").await;
+        sqlx::query("UPDATE invoices SET price_zatoshis = 10000000 WHERE id = 'inv'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Dust alone never counts.
+        see_payment(&pool, "dust", 60_000).await;
+        assert_eq!(status(&pool, "inv").await.1, 0);
+        see_payment(&pool, "first", 9_900_000).await;
+        assert_eq!(status(&pool, "inv").await.0, "underpaid");
+        // Below the 1% dust floor, but it is what checkout asks the buyer to add.
+        see_payment(&pool, "second", 100_000 - 1).await;
+        let (state, received, _) = status(&pool, "inv").await;
+        assert_eq!((state.as_str(), received), ("detected", 9_999_999));
+    }
+
+    #[tokio::test]
+    async fn seeing_the_same_payment_again_does_not_extend_expiry() {
+        let pool = shop().await;
+        crate::repair_tests::invoice(&pool, "inv", "m").await;
+        sqlx::query("UPDATE invoices SET price_zatoshis = 10000000 WHERE id = 'inv'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        see_payment(&pool, "first", 5_000_000).await;
+        sqlx::query("UPDATE invoices SET expires_at = '2099-01-01T00:00:00Z' WHERE id = 'inv'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        see_payment(&pool, "first", 5_000_000).await;
+        assert_eq!(status(&pool, "inv").await.2, "2099-01-01T00:00:00Z");
+    }
+
+    /// An invoice created while the idle scanner is fetching the tip must have the
+    /// blocks up to that tip scanned, not skipped.
+    #[tokio::test]
+    async fn idle_scanner_does_not_skip_blocks_for_a_just_created_invoice() {
+        let pool = shop().await;
+        let requested: Arc<RwLock<Vec<String>>> = Default::default();
+        let url = explorer_with(Some(pool.clone()), requested.clone()).await;
+        let last_height = Arc::new(RwLock::new(Some(ACTIVATION_HEIGHT - 1)));
+        scan(&pool, url, &last_height).await;
+        assert!(requested.read().await.iter().any(|p| p == "/v1/blocks/4465026"));
+        assert_eq!(*last_height.read().await, Some(ACTIVATION_HEIGHT));
     }
 }

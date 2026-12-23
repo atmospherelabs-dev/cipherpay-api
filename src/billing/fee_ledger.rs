@@ -104,7 +104,9 @@ pub async fn mark_fee_collected(pool: &SqlitePool, invoice_id: &str) -> anyhow::
             .fetch_optional(pool)
             .await?;
     if let Some(amount) = amount {
-        apply_collected(pool, invoice_id, amount).await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        apply_collected(&mut tx, invoice_id, amount).await?;
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -118,19 +120,46 @@ pub async fn record_direct_receipt(
     anyhow::ensure!(units > 0, "Invalid fee receipt");
     // Caller has verified raw transaction outputs and all contributing ZEC
     // transactions' confirmations. A mempool observation cannot earn rewards.
+    // The receipt and its credit commit together: a transaction with a receipt is not
+    // checked again, so a receipt without its credit would stay billed.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("INSERT INTO direct_fee_receipts(invoice_id,txid,units) VALUES (?,?,?) ON CONFLICT(invoice_id,txid) DO NOTHING")
-        .bind(invoice).bind(txid).bind(units).execute(pool).await?;
+        .bind(invoice).bind(txid).bind(units).execute(&mut *tx).await?;
     let total: i64 =
         sqlx::query_scalar("SELECT SUM(units) FROM direct_fee_receipts WHERE invoice_id=?")
             .bind(invoice)
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await?;
-    apply_collected(pool, invoice, total).await?;
+    apply_collected(&mut tx, invoice, total).await?;
+    tx.commit().await?;
     Ok(())
 }
 
-async fn apply_collected(pool: &SqlitePool, invoice: &str, received: i64) -> anyhow::Result<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+/// Credit receipts the ledger does not reflect yet: recorded before the ledger entry
+/// existed, or by an earlier version that stopped between the two writes.
+pub async fn credit_unapplied_receipts(pool: &SqlitePool) -> anyhow::Result<()> {
+    let behind: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT l.invoice_id, r.units FROM fee_ledger l
+         JOIN (SELECT invoice_id, SUM(units) AS units FROM direct_fee_receipts GROUP BY invoice_id) r
+           ON r.invoice_id = l.invoice_id
+         WHERE MIN(r.units, l.fee_amount_zatoshis) > l.collected_zatoshis LIMIT 8",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (invoice, units) in behind {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        apply_collected(&mut tx, &invoice, units).await?;
+        tx.commit().await?;
+        tracing::info!(invoice_id = %invoice, "Credited an unapplied fee receipt");
+    }
+    Ok(())
+}
+
+async fn apply_collected(
+    tx: &mut sqlx::SqliteConnection,
+    invoice: &str,
+    received: i64,
+) -> anyhow::Result<()> {
     let old: Option<(i64,i64,Option<String>)>=sqlx::query_as("SELECT fee_amount_zatoshis,collected_zatoshis,billing_cycle_id FROM fee_ledger WHERE invoice_id=?")
         .bind(invoice).fetch_optional(&mut *tx).await?;
     if let Some((due, previous, cycle)) = old {
@@ -144,7 +173,6 @@ async fn apply_collected(pool: &SqlitePool, invoice: &str, received: i64) -> any
                 .bind(delta).bind(delta).bind(delta).bind(delta).bind(cycle).execute(&mut *tx).await?;
         }
     }
-    tx.commit().await?;
     Ok(())
 }
 
@@ -282,5 +310,51 @@ mod actual_receipt_tests {
         .await
         .unwrap();
         assert_eq!(balance, (0, 100000));
+    }
+
+    async fn ledger() -> SqlitePool {
+        let p = crate::repair_tests::pool().await;
+        crate::repair_tests::merchant(&p, "m").await;
+        crate::repair_tests::invoice(&p, "i", "m").await;
+        sqlx::query("INSERT INTO billing_cycles(id,merchant_id,period_start,period_end,status) VALUES ('c','m','2026-01-01','2026-02-01','open')").execute(&p).await.unwrap();
+        create_fee_entry(&p, "i", "m", 0.001, 0.01).await.unwrap();
+        p
+    }
+
+    async fn outstanding(p: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT outstanding_zatoshis FROM billing_cycles WHERE id='c'")
+            .fetch_one(p)
+            .await
+            .unwrap()
+    }
+
+    /// The scanner never rechecks a transaction that already has a receipt, so a
+    /// receipt must not survive a failure to credit it.
+    #[tokio::test]
+    async fn receipt_is_not_kept_when_crediting_it_fails() {
+        let p = ledger().await;
+        sqlx::query("CREATE TRIGGER fail BEFORE UPDATE ON billing_cycles BEGIN SELECT RAISE(ABORT, 'test failure'); END").execute(&p).await.unwrap();
+        assert!(record_direct_receipt(&p, "i", "tx", 100_000).await.is_err());
+        let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM direct_fee_receipts")
+            .fetch_one(&p)
+            .await
+            .unwrap();
+        assert_eq!(receipts, 0);
+        sqlx::query("DROP TRIGGER fail").execute(&p).await.unwrap();
+        record_direct_receipt(&p, "i", "tx", 100_000).await.unwrap();
+        assert_eq!(outstanding(&p).await, 0);
+    }
+
+    #[tokio::test]
+    async fn receipts_missing_from_the_ledger_are_credited_once() {
+        let p = ledger().await;
+        sqlx::query("INSERT INTO direct_fee_receipts(invoice_id,txid,units) VALUES ('i','tx',40000)")
+            .execute(&p)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            credit_unapplied_receipts(&p).await.unwrap();
+            assert_eq!(outstanding(&p).await, 60_000);
+        }
     }
 }

@@ -72,6 +72,9 @@ pub async fn get_invoice_status(
     Ok(row)
 }
 
+/// Invoices the scanner still has to act on. A detected payment has already been sent,
+/// so its confirmation is awaited past `expires_at`; the 7 day limit only stops polling
+/// for transactions that were never mined.
 pub async fn get_pending_invoices(pool: &SqlitePool) -> anyhow::Result<Vec<Invoice>> {
     let rows = sqlx::query_as::<_, Invoice>(
         "SELECT id, merchant_id, memo_code, product_id, product_name, size,
@@ -86,8 +89,11 @@ pub async fn get_pending_invoices(pool: &SqlitePool) -> anyhow::Result<Vec<Invoi
          subscription_id,
          payment_link_id, is_donation, campaign_counted,
          confirmed_rate, confirmed_fiat_amount
-         FROM invoices WHERE status IN ('pending', 'underpaid', 'detected')
-         AND expires_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"
+         FROM invoices
+         WHERE (status IN ('pending', 'underpaid')
+                AND expires_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            OR (status = 'detected'
+                AND COALESCE(detected_at, created_at) > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days'))"
     )
     .fetch_all(pool)
     .await?;
