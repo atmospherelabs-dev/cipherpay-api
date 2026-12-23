@@ -6,8 +6,8 @@ End-to-end testing on Zcash testnet with real shielded transactions.
 
 | Role | What | Why |
 |------|------|-----|
-| **Merchant wallet** | UFVK + Unified Address | CipherPay uses the UFVK to decrypt memos, and displays the address to buyers |
-| **Buyer wallet** | Wallet with testnet ZEC | To send a shielded payment with the memo code |
+| **Merchant wallet** | UFVK + Unified Address | CipherPay uses the UFVK to derive a payment address per invoice and to detect payments to it |
+| **Buyer wallet** | Wallet with testnet ZEC | To send a shielded payment |
 
 You can use the same wallet app for both (different accounts), or two different apps.
 
@@ -80,61 +80,58 @@ Use the hosted testnet API, or run your own copy.
 
 1. Open the checkout preview — note the:
    - **Payment address** (or scan the QR code)
-   - **Memo code** (e.g. `CP-A7F3B2C1`)
    - **ZEC amount**
 
 2. In your **buyer** wallet:
-   - Send the displayed ZEC amount to the merchant address
-   - **Include the memo code** in the memo field (this is critical)
-   - Use a shielded (Orchard) transaction
+   - Send the displayed ZEC amount to that address. No memo is needed
+   - Use a shielded (Orchard or Ironwood) transaction
 
 3. Wait for detection:
    - **~5 seconds**: CipherPay detects the tx in the mempool → status becomes `DETECTED`
-   - **~75 seconds**: Transaction gets mined → status becomes `CONFIRMED`
+   - **~25 seconds**: Transaction gets mined → status becomes `CONFIRMED`
 
 ## How It Works Under the Hood
 
 ```
 Buyer sends ZEC → Mempool → CipherPay Scanner polls every 5s
                                     ↓
-                    Fetches raw tx hex from CipherScan API
+                    Fetches raw tx hex from ZecBlock API
                                     ↓
                     Trial-decrypts with merchant's UFVK
                                     ↓
-                    Memo matches invoice? → DETECTED!
+                    Address matches invoice? → DETECTED!
                                     ↓
                     Block mined? → CONFIRMED!
 ```
 
 The scanner:
-1. Polls `api.testnet.cipherscan.app/api/mempool` for new transaction IDs
-2. Fetches raw transaction hex via `api.testnet.cipherscan.app/api/tx/{txid}/raw`
-3. Parses the transaction, extracts Orchard actions
+1. Receives new transactions from the ZecBlock WebSocket, and polls the mempool as a fallback
+2. When polling, fetches raw transaction hex via `api.testnet.zecblock.com/v1/transactions/{txid}/raw`
+3. Parses the transaction, extracts Orchard and Ironwood actions
 4. Trial-decrypts each action using the merchant's UFVK (Orchard FVK)
-5. If decryption succeeds, extracts the memo text
-6. If memo contains an active invoice's memo code → marks as detected
-7. Polls `api.testnet.cipherscan.app/api/tx/{txid}` to check for block inclusion
+5. If decryption succeeds, reads the receiving address and amount
+6. If the address belongs to an active invoice → marks as detected
+7. Polls `api.testnet.zecblock.com/v1/transactions/{txid}` to check for block inclusion
 
 ## Troubleshooting
 
 ### "Price feed unavailable"
-CoinGecko API may be rate-limited. CipherPay falls back to ~220 EUR/~240 USD per ZEC.
+CoinGecko API may be rate-limited. CipherPay uses the last known rate; without one, invoices cannot be created until the feed returns.
 
 ### Scanner not detecting payment
 - Check the server logs (`RUST_LOG=cipherpay=debug`)
-- Verify the UFVK matches the receiving address
-- Ensure the memo code is exact (case-sensitive)
-- Ensure the transaction is Orchard-shielded (not transparent)
-- Check that `api.testnet.cipherscan.app` is reachable
+- Verify you paid the address shown on this invoice
+- Ensure the payment is shielded (not transparent or Sapling)
+- Check that `api.testnet.zecblock.com` is reachable
 
 ### Transaction detected but not confirmed
-- Testnet blocks mine every ~75 seconds
+- Testnet blocks mine every ~25 seconds
 - The block scanner polls every 15 seconds
 - Wait up to 2 minutes for confirmation
 
 ## Architecture Notes
 
-- CipherPay does NOT run a Zcash node — it uses CipherScan's existing APIs
+- CipherPay does NOT run a Zcash node — it uses the ZecBlock API
 - Trial decryption runs in native Rust (~1-5ms per tx, vs ~50-100ms in WASM)
 - The UFVK never leaves the server — same trust model as Stripe API keys
-- For sovereign privacy: self-host CipherPay, point scanner at your own CipherScan instance
+- For sovereign privacy: self-host CipherPay, point scanner at your own ZecBlock API instance

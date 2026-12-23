@@ -424,7 +424,7 @@ app.use('/api/premium/*', cipherPayMiddleware({
 
 Add `POST /x402/verify` to CipherPay. Resource servers call it with a txid, expected amount, and expected token. CipherPay trial-decrypts using the server's viewing key and returns valid/invalid.
 
-This reuses CipherPay's existing trial decryption engine and CipherScan integration. Minimal new code.
+This reuses CipherPay's existing trial decryption engine and ZecBlock integration. Minimal new code.
 
 **Same account as merchants.** Register with a viewing key, get an API key. Use invoices, x402 verification, or both.
 
