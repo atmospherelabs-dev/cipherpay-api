@@ -487,6 +487,7 @@ async fn confirmed_payment_total(
     pool: &SqlitePool,
     http: &reqwest::Client,
     api_url: &str,
+    required_confirmations: u64,
     invoice_id: &str,
 ) -> anyhow::Result<i64> {
     let payments = sqlx::query_as::<_, (String, i64)>(
@@ -497,7 +498,7 @@ async fn confirmed_payment_total(
     .await?;
     let mut total = 0i64;
     for (txid, amount) in payments {
-        if blocks::check_tx_confirmed(http, api_url, &txid).await? {
+        if blocks::check_tx_confirmations(http, api_url, &txid, required_confirmations).await? {
             total = total
                 .checked_add(amount)
                 .ok_or_else(|| anyhow::anyhow!("Payment total overflow"))?;
@@ -571,8 +572,14 @@ async fn scan_blocks(
             .collect();
         for invoice in &detected {
             if let Some(txid) = &invoice.detected_txid {
-                match confirmed_payment_total(pool, http, &config.cipherscan_api_url, &invoice.id)
-                    .await
+                match confirmed_payment_total(
+                    pool,
+                    http,
+                    &config.cipherscan_api_url,
+                    config.invoice_confirmations,
+                    &invoice.id,
+                )
+                .await
                 {
                     Ok(total) if total >= invoice.minimum_payment_zatoshis() => {
                         let mut invoice = invoice.clone();
@@ -1403,7 +1410,7 @@ mod payment_confirmation_tests {
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
             }
         });
-        let total = confirmed_payment_total(&pool, &reqwest::Client::new(), &url, "one")
+        let total = confirmed_payment_total(&pool, &reqwest::Client::new(), &url, 1, "one")
             .await
             .unwrap();
         assert_eq!(total, 600);
@@ -1544,6 +1551,7 @@ mod nu7_block_scan_tests {
             block_poll_interval_secs: 15,
             encryption_key: String::new(),
             invoice_expiry_minutes: 30,
+            invoice_confirmations: 1,
             data_purge_days: 30,
             coingecko_api_url: "http://127.0.0.1:9".into(),
             price_cache_secs: 60,

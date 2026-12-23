@@ -12,6 +12,8 @@ pub struct Config {
     #[allow(dead_code)]
     pub encryption_key: String,
     pub invoice_expiry_minutes: i64,
+    /// Blocks an invoice payment needs before it is `confirmed`.
+    pub invoice_confirmations: u64,
     #[allow(dead_code)]
     pub data_purge_days: i64,
     pub coingecko_api_url: String,
@@ -60,6 +62,9 @@ impl Config {
             encryption_key: env::var("ENCRYPTION_KEY").unwrap_or_default(),
             invoice_expiry_minutes: env::var("INVOICE_EXPIRY_MINUTES")
                 .unwrap_or_else(|_| "30".into())
+                .parse()?,
+            invoice_confirmations: env::var("INVOICE_CONFIRMATIONS")
+                .unwrap_or_else(|_| "3".into())
                 .parse()?,
             data_purge_days: env::var("DATA_PURGE_DAYS")
                 .unwrap_or_else(|_| "30".into())
@@ -122,6 +127,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        if !(1..=100).contains(&self.invoice_confirmations) {
+            anyhow::bail!("INVOICE_CONFIRMATIONS must be between 1 and 100");
+        }
         if !self.is_testnet() && self.encryption_key.is_empty() {
             anyhow::bail!(
                 "ENCRYPTION_KEY is required in production (mainnet). Set a 64-char hex key."

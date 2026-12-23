@@ -188,19 +188,27 @@ pub async fn check_tx_confirmed(
     api_url: &str,
     txid: &str,
 ) -> anyhow::Result<bool> {
-    let resp: serde_json::Value =
-        super::api::get(http, api_url, &format!("transactions/{txid}")).await?;
-
-    let confirmed = transaction_confirmed(&resp);
-
-    Ok(confirmed)
+    check_tx_confirmations(http, api_url, txid, 1).await
 }
 
-fn transaction_confirmed(resp: &serde_json::Value) -> bool {
+/// Checks if a transaction has at least `required` confirmations.
+pub async fn check_tx_confirmations(
+    http: &reqwest::Client,
+    api_url: &str,
+    txid: &str,
+    required: u64,
+) -> anyhow::Result<bool> {
+    let resp: serde_json::Value =
+        super::api::get(http, api_url, &format!("transactions/{txid}")).await?;
+    Ok(transaction_confirmed(&resp, required))
+}
+
+fn transaction_confirmed(resp: &serde_json::Value, required: u64) -> bool {
     if let Some(confirmations) = resp.get("confirmations") {
-        return confirmations.as_u64().is_some_and(|c| c >= 1);
+        return confirmations.as_u64().is_some_and(|c| c >= required);
     }
-    resp["block_height"]
+    // A height alone proves one confirmation, not more.
+    required <= 1 && resp["block_height"]
         .as_u64()
         .or_else(|| resp["blockHeight"].as_u64())
         .is_some_and(|h| h > 0)
@@ -212,16 +220,20 @@ mod tests {
     #[test]
     fn reorged_and_unconfirmed_transactions_do_not_count() {
         assert!(!transaction_confirmed(
-            &serde_json::json!({"block_height":100,"confirmations":0})
+            &serde_json::json!({"block_height":100,"confirmations":0}),
+            1
         ));
         assert!(!transaction_confirmed(
-            &serde_json::json!({"block_height":100,"confirmations":-1})
+            &serde_json::json!({"block_height":100,"confirmations":-1}),
+            1
         ));
         assert!(!transaction_confirmed(
-            &serde_json::json!({"block_height":0})
+            &serde_json::json!({"block_height":0}),
+            1
         ));
         assert!(transaction_confirmed(
-            &serde_json::json!({"block_height":100,"confirmations":2})
+            &serde_json::json!({"block_height":100,"confirmations":2}),
+            1
         ));
     }
 
@@ -266,5 +278,15 @@ mod tests {
 
         let txids = extract_block_txids(&resp, 0).unwrap();
         assert!(txids.is_empty());
+    }
+
+    #[test]
+    fn required_depth_is_respected() {
+        let at = |c: i64| serde_json::json!({"block_height": 100, "confirmations": c});
+        assert!(!transaction_confirmed(&at(2), 3));
+        assert!(transaction_confirmed(&at(3), 3));
+        let height_only = serde_json::json!({"block_height": 100});
+        assert!(transaction_confirmed(&height_only, 1));
+        assert!(!transaction_confirmed(&height_only, 3));
     }
 }

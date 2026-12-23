@@ -7,7 +7,7 @@ Built on the [ZecBlock](https://zecblock.com) API. No full node required.
 ## Features
 
 - **Shielded payments** — trial decryption of Orchard and Ironwood outputs with the merchant's viewing key. Sapling and transparent payments are not detected
-- **Mempool detection** — payments detected in ~5 seconds, confirmed after 1 block
+- **Mempool detection** — payments detected in ~5 seconds, confirmed after 3 blocks
 - **Multi-currency pricing** — prices in EUR, USD, BRL, GBP with real-time ZEC conversion
 - **Products & prices** — Stripe-like product catalog with multiple price points per product
 - **Subscriptions** — recurring billing with automatic invoice generation
@@ -111,7 +111,7 @@ Configure your webhook URL in the dashboard. CipherPay sends POST requests signe
 |-------|------|
 | `detected` | Payment seen in the mempool, not confirmed yet |
 | `underpaid` | Less than the invoice amount received |
-| `confirmed` | Payment confirmed (1 block, about 25 seconds). Fulfil on this event |
+| `confirmed` | Payment confirmed (3 blocks by default, about 75 seconds). Fulfil on this event |
 | `expired` | Invoice timed out or was cancelled |
 | `refunded` | Merchant recorded a refund |
 
@@ -239,6 +239,7 @@ See [`.env.example`](.env.example) for all options. Key settings:
 | `MEMPOOL_POLL_INTERVAL_SECS` | How often to scan mempool (default: 5s) |
 | `BLOCK_POLL_INTERVAL_SECS` | How often to scan blocks (default: 15s) |
 | `INVOICE_EXPIRY_MINUTES` | Invoice TTL (default: 30min) |
+| `INVOICE_CONFIRMATIONS` | Blocks before an invoice is confirmed, 1 to 100 (default: 3, about 75 s). x402 and sessions always use 1 |
 | `DATA_PURGE_DAYS` | Days before customer data is purged (default: 30) |
 | `FEE_RATE` | Fee rate on confirmed payments (default: 0.01 = 1%) |
 | `FEE_ADDRESS` | Zcash address for fee settlement |
