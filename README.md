@@ -112,7 +112,7 @@ Configure your webhook URL in the dashboard. CipherPay sends POST requests signe
 | `detected` | Payment seen in the mempool, not confirmed yet |
 | `underpaid` | Less than the invoice amount received |
 | `confirmed` | Payment confirmed (3 blocks by default, about 75 seconds). Fulfil on this event |
-| `expired` | Invoice timed out or was cancelled |
+| `expired` | Invoice timed out or was cancelled. A timeout is applied only after the scanner has checked the mempool and blocks past the deadline |
 | `refunded` | Merchant recorded a refund |
 
 Subscription and ticket events are listed in the [webhook docs](https://cipherpay.app/docs).

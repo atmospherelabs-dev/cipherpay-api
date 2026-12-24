@@ -9,6 +9,8 @@ const RECONNECT_MAX_SECS: u64 = 30;
 pub struct MempoolPush {
     pub txid: String,
     pub raw_hex: String,
+    /// When it arrived here; it may wait behind a slow scan before it is processed.
+    pub received_at: crate::timefmt::OffsetDateTime,
 }
 
 /// Converts an HTTP(S) API URL to its WebSocket equivalent.
@@ -126,6 +128,7 @@ fn parse_mempool_tx(text: &str) -> Option<MempoolPush> {
     Some(MempoolPush {
         txid,
         raw_hex: raw_hex.to_string(),
+        received_at: crate::timefmt::now(),
     })
 }
 

@@ -87,7 +87,7 @@ async fn payment_ledger_and_outbox_are_idempotent_and_atomic() {
     merchant(&pool, "a").await;
     invoice(&pool, "one", "a").await;
     assert_eq!(
-        crate::invoices::record_payment(&pool, "one", "part1", 400)
+        crate::invoices::record_payment(&pool, "one", "part1", 400, crate::timefmt::now())
             .await
             .unwrap(),
         400
@@ -96,13 +96,13 @@ async fn payment_ledger_and_outbox_are_idempotent_and_atomic() {
         .await
         .unwrap();
     assert_eq!(
-        crate::invoices::record_payment(&pool, "one", "part1", 400)
+        crate::invoices::record_payment(&pool, "one", "part1", 400, crate::timefmt::now())
             .await
             .unwrap(),
         400
     );
     assert_eq!(
-        crate::invoices::record_payment(&pool, "one", "part2", 600)
+        crate::invoices::record_payment(&pool, "one", "part2", 600, crate::timefmt::now())
             .await
             .unwrap(),
         1000
@@ -147,7 +147,7 @@ async fn account_deletion_rolls_back_on_failure() {
     let pool = pool().await;
     merchant(&pool, "a").await;
     invoice(&pool, "one", "a").await;
-    crate::invoices::record_payment(&pool, "one", "tx", 1000)
+    crate::invoices::record_payment(&pool, "one", "tx", 1000, crate::timefmt::now())
         .await
         .unwrap();
     sqlx::query("CREATE TRIGGER deny_delete BEFORE DELETE ON merchants BEGIN SELECT RAISE(ABORT,'injected failure'); END").execute(&pool).await.unwrap();

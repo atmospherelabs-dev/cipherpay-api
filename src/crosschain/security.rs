@@ -84,10 +84,16 @@ pub async fn access(
 }
 
 /// During recovery the scanner may accept only the provider's verified delivery,
-/// never an unrelated direct transfer at an obsolete fiat exchange rate.
-pub async fn accepts_payment(pool: &SqlitePool, id: &str, txid: &str) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM crosschain_attempts WHERE invoice_id=? AND price_expires_at<=strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+/// never an unrelated direct transfer at an obsolete fiat exchange rate. A direct transfer
+/// is judged by `sent_at`, the earliest it may have been sent, not by when it is read.
+pub async fn accepts_payment(
+    pool: &SqlitePool,
+    id: &str,
+    txid: &str,
+    sent_at: crate::timefmt::OffsetDateTime,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM crosschain_attempts WHERE invoice_id=? AND price_expires_at<=?)
       OR EXISTS(SELECT 1 FROM crosschain_deliveries WHERE invoice_id=? AND lower(txid)=lower(?))
       OR EXISTS(SELECT 1 FROM invoice_payments WHERE invoice_id=? AND txid=?)")
-        .bind(id).bind(id).bind(txid).bind(id).bind(txid).fetch_one(pool).await?)
+        .bind(id).bind(sent_at.format_z()).bind(id).bind(txid).bind(id).bind(txid).fetch_one(pool).await?)
 }

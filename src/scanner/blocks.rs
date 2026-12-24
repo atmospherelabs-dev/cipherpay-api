@@ -1,3 +1,4 @@
+use crate::timefmt::OffsetDateTime;
 use serde::Deserialize;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -73,12 +74,27 @@ pub async fn get_chain_height(http: &reqwest::Client, api_url: &str) -> anyhow::
 const BLOCK_FETCH_RETRIES: u32 = 3;
 const BLOCK_FETCH_BASE_DELAY_MS: u64 = 1000;
 
-/// Fetches txids from a single block with retry + exponential backoff.
-async fn fetch_single_block_txids(
+#[derive(Debug, PartialEq)]
+pub struct Block {
+    /// The block's own timestamp, when the API reports one.
+    pub time: Option<OffsetDateTime>,
+    pub txids: Vec<String>,
+}
+
+fn block_time(resp: &serde_json::Value) -> Option<OffsetDateTime> {
+    let value = &resp["timestamp"];
+    let secs = value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|s| s.parse().ok()))?;
+    OffsetDateTime::from_unix_timestamp(secs).ok()
+}
+
+/// Fetches a single block with retry + exponential backoff.
+pub async fn fetch_block(
     http: &reqwest::Client,
     api_url: &str,
     height: u64,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<Block> {
     let path = format!("blocks/{height}");
     let mut last_err = None;
 
@@ -97,7 +113,12 @@ async fn fetch_single_block_txids(
         };
 
         match extract_block_txids(&resp, height) {
-            Ok(txids) => return Ok(txids),
+            Ok(txids) => {
+                return Ok(Block {
+                    time: block_time(&resp),
+                    txids,
+                })
+            }
             Err(e) => {
                 last_err = Some(e);
                 continue;
@@ -140,30 +161,30 @@ fn extract_block_txids(resp: &serde_json::Value, height: u64) -> anyhow::Result<
 
 const BLOCK_FETCH_BATCH_SIZE: usize = 10;
 
-/// Fetches transaction IDs from a range of blocks in parallel batches.
+/// Fetches a range of blocks, in height order, in parallel batches.
 /// Individual block failures are isolated — other blocks in the batch still
 /// get processed. Returns an error only if ANY block failed (so the caller
 /// knows not to advance last_height past the failed block).
-pub async fn fetch_block_txids(
+pub async fn fetch_blocks(
     http: &reqwest::Client,
     api_url: &str,
     start_height: u64,
     end_height: u64,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<Vec<Block>> {
     let heights: Vec<u64> = (start_height..=end_height).collect();
-    let mut all_txids = Vec::new();
+    let mut blocks = Vec::new();
     let mut first_failed_height: Option<u64> = None;
     let mut last_error: Option<anyhow::Error> = None;
 
     for chunk in heights.chunks(BLOCK_FETCH_BATCH_SIZE) {
         let futures: Vec<_> = chunk
             .iter()
-            .map(|&h| async move { (h, fetch_single_block_txids(http, api_url, h).await) })
+            .map(|&h| async move { (h, fetch_block(http, api_url, h).await) })
             .collect();
         let results = futures::future::join_all(futures).await;
         for (h, result) in results {
             match result {
-                Ok(txids) => all_txids.extend(txids),
+                Ok(block) => blocks.push(block),
                 Err(e) => {
                     tracing::error!(height = h, error = %e, "Block fetch failed after retries");
                     if first_failed_height.is_none() {
@@ -179,7 +200,7 @@ pub async fn fetch_block_txids(
         return Err(e);
     }
 
-    Ok(all_txids)
+    Ok(blocks)
 }
 
 /// Checks if a transaction has been confirmed (included in a block).
@@ -216,7 +237,17 @@ fn transaction_confirmed(resp: &serde_json::Value, required: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_block_txids, transaction_confirmed};
+    use super::{block_time, extract_block_txids, transaction_confirmed};
+
+    #[test]
+    fn block_time_reads_text_and_numeric_seconds() {
+        for value in [serde_json::json!("1790662825"), serde_json::json!(1790662825)] {
+            let time = block_time(&serde_json::json!({ "timestamp": value })).unwrap();
+            assert_eq!(time.unix_timestamp(), 1_790_662_825);
+        }
+        assert_eq!(block_time(&serde_json::json!({})), None);
+    }
+
     #[test]
     fn reorged_and_unconfirmed_transactions_do_not_count() {
         assert!(!transaction_confirmed(

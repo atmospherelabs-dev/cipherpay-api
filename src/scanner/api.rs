@@ -74,7 +74,7 @@ mod tests {
             (
                 "/v1/mempool",
                 200,
-                envelope(serde_json::json!({"transactions": [{"txid": "abc"}]})),
+                envelope(serde_json::json!({"count": 1, "transactions": [{"txid": "abc"}]})),
             ),
             (
                 "/v1/transactions/abc/raw",
@@ -89,7 +89,9 @@ mod tests {
             (
                 "/v1/blocks/100",
                 200,
-                envelope(serde_json::json!({"transactions": [{"txid": "abc"}]})),
+                envelope(
+                    serde_json::json!({"timestamp": "1790662825", "transactions": [{"txid": "abc"}]}),
+                ),
             ),
             (
                 "/v1/transactions/abc",
@@ -114,7 +116,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             mempool::fetch_mempool_txids(&http, &base).await.unwrap(),
-            vec!["abc"]
+            (vec!["abc".to_string()], true)
         );
         assert_eq!(
             mempool::fetch_raw_tx(&http, &format!("{base}/v1/"), "abc")
@@ -124,10 +126,11 @@ mod tests {
         );
         assert_eq!(blocks::get_chain_height(&http, &base).await.unwrap(), 100);
         assert_eq!(
-            blocks::fetch_block_txids(&http, &base, 100, 100)
-                .await
-                .unwrap(),
-            vec!["abc"]
+            blocks::fetch_blocks(&http, &base, 100, 100).await.unwrap(),
+            vec![blocks::Block {
+                time: crate::timefmt::OffsetDateTime::from_unix_timestamp(1_790_662_825).ok(),
+                txids: vec!["abc".into()],
+            }]
         );
         assert!(blocks::check_tx_confirmed(&http, &base, "abc")
             .await
@@ -175,6 +178,7 @@ mod tests {
         assert!(mempool::fetch_mempool_txids(&http, &base)
             .await
             .unwrap()
+            .0
             .is_empty());
     }
 }

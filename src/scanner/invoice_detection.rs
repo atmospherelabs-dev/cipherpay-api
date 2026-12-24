@@ -78,24 +78,34 @@ pub(super) async fn is_dust(
     Ok(received + tx_total < invoice.minimum_payment_zatoshis())
 }
 
+/// `sent_at` is the earliest the transaction may have been sent; `None` skips the deadline
+/// check for deliveries that were already verified.
 /// Returns list of invoice IDs that were newly marked as detected (for fee scanning).
 pub(super) async fn apply_mempool_invoice_totals(
     pool: &SqlitePool,
     http: &reqwest::Client,
     config: &Config,
     txid: &str,
+    sent_at: Option<crate::timefmt::OffsetDateTime>,
     invoice_totals: &InvoiceTotals,
 ) -> anyhow::Result<Vec<String>> {
     let mut newly_detected = Vec::new();
+    let price_time = sent_at.unwrap_or_else(crate::timefmt::now);
 
     for (invoice_id, (invoice, tx_total)) in invoice_totals {
-        if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid).await? { continue; }
+        if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid, price_time).await? { continue; }
         if is_dust(pool, invoice, txid, *tx_total).await? {
             tracing::debug!(invoice_id, tx_total, "Ignoring dust payment");
             continue;
         }
+        if let Some(sent_at) = sent_at {
+            if !invoices::accepts_payment_sent_at(pool, invoice_id, sent_at).await? {
+                tracing::debug!(invoice_id, "Ignoring payment sent after expiry");
+                continue;
+            }
+        }
 
-        let new_received = invoices::record_payment(pool, invoice_id, txid, *tx_total).await?;
+        let new_received = invoices::record_payment(pool, invoice_id, txid, *tx_total, price_time).await?;
 
         let min = invoice.minimum_payment_zatoshis();
 

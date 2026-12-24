@@ -305,11 +305,17 @@ pub async fn mark_expired(pool: &SqlitePool, invoice_id: &str) -> anyhow::Result
     Ok(())
 }
 
-pub async fn expire_old_invoices(pool: &SqlitePool) -> anyhow::Result<u64> {
+/// Expire unpaid invoices whose deadline is before `through`, the time up to which the
+/// scanner has looked for payments.
+pub async fn expire_old_invoices(
+    pool: &SqlitePool,
+    through: crate::timefmt::OffsetDateTime,
+) -> anyhow::Result<u64> {
     let result = sqlx::query(
         "UPDATE invoices SET status = 'expired'
-         WHERE status IN ('pending', 'underpaid') AND expires_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"
+         WHERE status IN ('pending', 'underpaid') AND expires_at < ?",
     )
+    .bind(through.format_z())
     .execute(pool)
     .await?;
 
@@ -318,6 +324,22 @@ pub async fn expire_old_invoices(pool: &SqlitePool) -> anyhow::Result<u64> {
         tracing::info!(count, "Expired old invoices");
     }
     Ok(count)
+}
+
+/// Whether a payment that may have been sent as early as `sent_at` reached an open invoice
+/// before its deadline. Reads the current deadline: an earlier part payment extends it.
+pub async fn accepts_payment_sent_at(
+    pool: &SqlitePool,
+    invoice_id: &str,
+    sent_at: crate::timefmt::OffsetDateTime,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT status NOT IN ('pending', 'underpaid') OR expires_at >= ? FROM invoices WHERE id = ?",
+    )
+    .bind(sent_at.format_z())
+    .bind(invoice_id)
+    .fetch_one(pool)
+    .await?)
 }
 
 pub async fn mark_underpaid(
@@ -350,14 +372,16 @@ pub async fn mark_underpaid(
 /// If this txid was already recorded for this invoice, the INSERT is ignored
 /// and the existing total is returned unchanged — preventing double-counting
 /// after scanner restarts or seen_txids eviction.
+/// `sent_at` is the earliest the transaction may have been sent.
 /// Returns the new total received_zatoshis.
 pub async fn record_payment(
     pool: &SqlitePool,
     invoice_id: &str,
     txid: &str,
     zatoshis: i64,
+    sent_at: crate::timefmt::OffsetDateTime,
 ) -> anyhow::Result<i64> {
-    if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid).await? {
+    if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid, sent_at).await? {
         return Ok(sqlx::query_scalar("SELECT received_zatoshis FROM invoices WHERE id=?").bind(invoice_id).fetch_one(pool).await?);
     }
     let result = sqlx::query(

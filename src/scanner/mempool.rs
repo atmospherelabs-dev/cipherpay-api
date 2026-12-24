@@ -5,6 +5,8 @@ const BATCH_SIZE: usize = 20;
 
 #[derive(Debug, Deserialize)]
 struct MempoolResponse {
+    /// Transactions in the mempool. The explorer lists at most 50 of them.
+    count: Option<usize>,
     transactions: Vec<MempoolTx>,
 }
 
@@ -13,14 +15,15 @@ struct MempoolTx {
     txid: String,
 }
 
-/// Fetches current mempool transaction IDs from ZecBlock API.
+/// Fetches current mempool transaction IDs from ZecBlock API, and whether they are all of them.
 pub async fn fetch_mempool_txids(
     http: &reqwest::Client,
     api_url: &str,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<(Vec<String>, bool)> {
     let resp: MempoolResponse = super::api::get(http, api_url, "mempool").await?;
 
-    Ok(resp.transactions.into_iter().map(|tx| tx.txid).collect())
+    let complete = resp.count == Some(resp.transactions.len());
+    Ok((resp.transactions.into_iter().map(|tx| tx.txid).collect(), complete))
 }
 
 /// Fetches raw transaction hex from ZecBlock API.

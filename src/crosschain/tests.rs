@@ -825,7 +825,7 @@ async fn unused_reservation_preserves_and_resolves_direct_fee_obligation() {
     reserve(&p, "i", body["deadline"].as_str().unwrap(), Some(&body))
         .await
         .unwrap();
-    let paid = crate::invoices::record_payment(&p, "i", "direct", inv.price_zatoshis)
+    let paid = crate::invoices::record_payment(&p, "i", "direct", inv.price_zatoshis, crate::timefmt::now())
         .await
         .unwrap();
     crate::invoices::mark_detected(&p, "i", "direct", paid)
@@ -897,7 +897,7 @@ async fn quote_never_extends_direct_price_lock_and_recovery_accepts_only_deliver
         .await
         .unwrap();
     assert_eq!(
-        crate::invoices::record_payment(&p, "i", "late-direct", 10000000)
+        crate::invoices::record_payment(&p, "i", "late-direct", 10000000, crate::timefmt::now())
             .await
             .unwrap(),
         0
@@ -907,13 +907,13 @@ async fn quote_never_extends_direct_price_lock_and_recovery_accepts_only_deliver
         .await
         .unwrap();
     assert_eq!(
-        crate::invoices::record_payment(&p, "i", "delivery", 10000000)
+        crate::invoices::record_payment(&p, "i", "delivery", 10000000, crate::timefmt::now())
             .await
             .unwrap(),
         10000000
     );
     assert_eq!(
-        crate::invoices::record_payment(&p, "i", "delivery", 10000000)
+        crate::invoices::record_payment(&p, "i", "delivery", 10000000, crate::timefmt::now())
             .await
             .unwrap(),
         10000000

@@ -1,4 +1,4 @@
-use crate::timefmt::TimestampExt;
+use crate::timefmt::{Duration, OffsetDateTime, TimestampExt};
 mod api;
 pub mod blocks;
 pub mod decrypt;
@@ -8,7 +8,7 @@ pub mod metrics;
 pub mod ws;
 
 use sqlx::SqlitePool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;
@@ -24,6 +24,47 @@ pub type SeenTxids = Arc<RwLock<HashMap<String, Instant>>>;
 
 const SEEN_TXID_TTL_SECS: u64 = 3600; // 1 hour
 const SEEN_TXID_EVICT_INTERVAL: u64 = 300; // run eviction every 5 minutes
+
+/// Longest a payment sent on time is expected to wait for a block. When only its block is
+/// known, a payment counts as on time if it was mined within this long after the deadline.
+const PAYMENT_GRACE: Duration = Duration::minutes(10);
+/// The explorer may answer a mempool read from a cache up to this old.
+const MEMPOOL_CACHE_AGE: Duration = Duration::seconds(20);
+/// How long mempool reads are remembered while waiting for a block newer than them.
+const MEMPOOL_READS_KEPT: Duration = Duration::hours(1);
+/// How often an idle scanner parses transactions from the tip, and how many.
+const PARSER_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+const PARSER_PROBE_TXS: usize = 5;
+
+/// What the block scanner remembers between passes.
+#[derive(Default)]
+struct BlockProgress {
+    /// Height and time of the last tip that was scanned.
+    tip: Option<(u64, OffsetDateTime)>,
+    /// When transactions of a current block were last parsed.
+    parsed_at: Option<Instant>,
+}
+
+/// Deadlines before this moment can be enforced: every payment that met them was looked for.
+///
+/// A complete mempool read settles the deadlines before it once a block at least as recent has
+/// been scanned: a payment was either still in that mempool or already in a scanned block. A
+/// read newer than the tip proves nothing, because the explorer lists blocks later than its
+/// node drops their transactions from the mempool. Without a usable read, scanned blocks alone
+/// settle deadlines `PAYMENT_GRACE` before the tip.
+fn deadlines_covered(
+    mempool_reads: &[OffsetDateTime],
+    tip_time: OffsetDateTime,
+) -> OffsetDateTime {
+    let by_blocks = tip_time - PAYMENT_GRACE;
+    let by_mempool = mempool_reads.iter().copied().filter(|read_at| *read_at <= tip_time).max();
+    by_mempool.map_or(by_blocks, |read_at| read_at.max(by_blocks))
+}
+
+fn remember_mempool_read(reads: &mut Vec<OffsetDateTime>, read_at: OffsetDateTime) {
+    reads.retain(|earlier| *earlier > read_at - MEMPOOL_READS_KEPT);
+    reads.push(read_at);
+}
 
 /// Pre-computed decryption keys for all merchants, refreshed when the merchant set changes.
 struct KeyCache {
@@ -82,10 +123,14 @@ pub async fn run(
     let mempool_webhook_http = webhook_http.clone();
     let mempool_seen = seen_txids.clone();
     let mempool_cb = circuit_breaker.clone();
+    // Recent mempool reads in which every transaction could be checked.
+    let mempool_reads: Arc<RwLock<Vec<OffsetDateTime>>> = Default::default();
+    let block_mempool_reads = mempool_reads.clone();
     let has_ws = ws_rx.is_some();
 
     let mempool_handle = tokio::spawn(async move {
         let mut key_cache: Option<KeyCache> = None;
+        let mut unreadable = HashSet::new();
         let mut ws_receiver = ws_rx;
 
         // With WS: poll every 30s as a slow fallback. Without: use configured interval.
@@ -134,8 +179,11 @@ pub async fn run(
                         continue;
                     }
                     let mempool_start = Instant::now();
-                    match scan_mempool(&mempool_config, &mempool_pool, &mempool_http, &mempool_webhook_http, &mempool_seen, &mut key_cache).await {
-                        Ok(_) => {
+                    match scan_mempool(&mempool_config, &mempool_pool, &mempool_http, &mempool_webhook_http, &mempool_seen, &mut unreadable, &mut key_cache).await {
+                        Ok(complete) => {
+                            if let Some(read_at) = complete {
+                                remember_mempool_read(&mut *mempool_reads.write().await, read_at);
+                            }
                             mempool_cb.record_success();
                             metrics::global().set_last_mempool_scan_ms(mempool_start.elapsed().as_millis() as u64);
                         }
@@ -166,19 +214,18 @@ pub async fn run(
 
     let block_handle = tokio::spawn(async move {
         let mut key_cache: Option<KeyCache> = None;
+        let mut progress = BlockProgress::default();
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(
             block_config.block_poll_interval_secs,
         ));
         loop {
             interval.tick().await;
-            let _ = invoices::expire_old_invoices(&block_pool).await;
-
             if block_cb.is_open() {
                 tracing::debug!("ZecBlock circuit breaker open, skipping block scan");
                 continue;
             }
             let block_start = Instant::now();
-            match scan_blocks(
+            match scan_blocks_and_expire(
                 &block_config,
                 &block_pool,
                 &block_http,
@@ -187,6 +234,8 @@ pub async fn run(
                 &last_height,
                 &mut key_cache,
                 &block_prices,
+                &block_mempool_reads,
+                &mut progress,
             )
             .await
             {
@@ -304,39 +353,45 @@ fn spawn_payment_webhook(
     crate::webhooks::wake();
 }
 
+/// Returns the time the read vouches for if the whole mempool has been checked, or `None` if
+/// part of it could not be. Transactions the parser rejects are kept in `unreadable`: they are
+/// skipped and reported once, and do not stop the others from being checked.
 async fn scan_mempool(
     config: &Config,
     pool: &SqlitePool,
     http: &reqwest::Client,
     webhook_http: &reqwest::Client,
     seen: &SeenTxids,
+    unreadable: &mut HashSet<String>,
     key_cache: &mut Option<KeyCache>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<OffsetDateTime>> {
+    let read_at = crate::timefmt::now() - MEMPOOL_CACHE_AGE;
     let pending = invoices::get_pending_invoices(pool).await?;
     if pending.is_empty() {
-        return Ok(());
+        return Ok(Some(read_at));
     }
 
     let merchants = crate::merchants::get_all_merchants(pool, &config.encryption_key).await?;
     let fee_ufvk = config.fee_ufvk.as_deref();
     if merchants.is_empty() && fee_ufvk.is_none() {
-        return Ok(());
+        return Ok(Some(read_at));
     }
 
     let cached_keys = refresh_key_cache(key_cache, &merchants, fee_ufvk);
 
-    let mempool_txids = mempool::fetch_mempool_txids(http, &config.cipherscan_api_url).await?;
+    let (mempool_txids, all_listed) = mempool::fetch_mempool_txids(http, &config.cipherscan_api_url).await?;
+    unreadable.retain(|txid| mempool_txids.contains(txid));
 
     let new_txids: Vec<String> = {
         let seen_set = seen.read().await;
         mempool_txids
             .into_iter()
-            .filter(|txid| !seen_set.contains_key(txid))
+            .filter(|txid| !seen_set.contains_key(txid) && !unreadable.contains(txid))
             .collect()
     };
 
     if new_txids.is_empty() {
-        return Ok(());
+        return Ok((all_listed && unreadable.is_empty()).then_some(read_at));
     }
 
     metrics::global().record_mempool_txs(new_txids.len() as u64);
@@ -351,19 +406,31 @@ async fn scan_mempool(
 
     let invoice_index = matching::InvoiceIndex::build(&pending);
 
+    // How long these transactions have been waiting is unknown.
+    let sent_at = read_at - PAYMENT_GRACE;
+
     for (txid, raw_hex) in &raw_txs {
-        let invoice_totals = invoice_detection::collect_mempool_invoice_totals(
+        let invoice_totals = match invoice_detection::collect_mempool_invoice_totals(
             txid,
             raw_hex,
             cached_keys,
             &invoice_index,
             invoice_detection::MempoolSource::Polling,
-        )?;
+        ) {
+            Ok(totals) => totals,
+            Err(e) => {
+                metrics::global().record_scan_error(&format!("Unreadable mempool transaction: {e}"));
+                tracing::warn!(txid, error = %e, "Skipping unreadable mempool transaction");
+                unreadable.insert(txid.clone());
+                continue;
+            }
+        };
         let detected = invoice_detection::apply_mempool_invoice_totals(
             pool,
             webhook_http,
             config,
             txid,
+            Some(sent_at),
             &invoice_totals,
         )
         .await?;
@@ -373,7 +440,8 @@ async fn scan_mempool(
         seen.write().await.insert(txid.clone(), Instant::now());
     }
 
-    Ok(())
+    let complete = all_listed && unreadable.is_empty() && raw_txs.len() == new_txids.len();
+    Ok(complete.then_some(read_at))
 }
 
 /// Process a single mempool transaction pushed via WebSocket (with raw_hex included).
@@ -412,6 +480,7 @@ async fn process_ws_mempool_tx(
         webhook_http,
         config,
         &push.txid,
+        Some(push.received_at),
         &invoice_totals,
     )
     .await?;
@@ -512,6 +581,54 @@ async fn confirmed_payment_total(
     Ok(total)
 }
 
+/// Scan new blocks, then expire the invoices whose deadline the scanner has covered.
+async fn scan_blocks_and_expire(
+    config: &Config,
+    pool: &SqlitePool,
+    http: &reqwest::Client,
+    webhook_http: &reqwest::Client,
+    seen: &SeenTxids,
+    last_height: &Arc<RwLock<Option<u64>>>,
+    key_cache: &mut Option<KeyCache>,
+    price_service: &PriceService,
+    mempool_reads: &RwLock<Vec<OffsetDateTime>>,
+    progress: &mut BlockProgress,
+) -> anyhow::Result<()> {
+    // Taken before the tip is read, in case a block time runs ahead of the clock.
+    let mempool_reads = mempool_reads.read().await.clone();
+    let caught_up = scan_blocks(
+        config,
+        pool,
+        http,
+        webhook_http,
+        seen,
+        last_height,
+        key_cache,
+        price_service,
+        progress,
+    )
+    .await?;
+    if let Some(tip_time) = caught_up {
+        invoices::expire_old_invoices(pool, deadlines_covered(&mempool_reads, tip_time)).await?;
+    }
+    Ok(())
+}
+
+/// Parse a few transactions of the tip block, the coinbase and the latest ones, so a parser
+/// that cannot read current blocks shows up before an invoice depends on it.
+async fn probe_parser(http: &reqwest::Client, api_url: &str, height: u64) -> anyhow::Result<()> {
+    let block = blocks::fetch_block(http, api_url, height).await?;
+    let (first, rest) = block.txids.split_at(block.txids.len().min(1));
+    for txid in first.iter().chain(rest.iter().rev().take(PARSER_PROBE_TXS - 1)) {
+        let raw_hex = mempool::fetch_raw_tx(http, api_url, txid).await?;
+        decrypt::validate_raw_transaction(&raw_hex)
+            .map_err(|e| anyhow::anyhow!("Cannot read block {height}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Returns the time of the tip once every block up to it has been scanned, or `None` while
+/// catching up or idle.
 async fn scan_blocks(
     config: &Config,
     pool: &SqlitePool,
@@ -521,7 +638,8 @@ async fn scan_blocks(
     last_height: &Arc<RwLock<Option<u64>>>,
     key_cache: &mut Option<KeyCache>,
     price_service: &PriceService,
-) -> anyhow::Result<()> {
+    progress: &mut BlockProgress,
+) -> anyhow::Result<Option<OffsetDateTime>> {
     if config.fee_enabled() {
         billing::credit_unapplied_receipts(pool).await?;
         let fees: Vec<(String,String)>=sqlx::query_as("SELECT p.invoice_id,p.txid FROM invoice_payments p JOIN invoices i ON i.id=p.invoice_id
@@ -555,7 +673,7 @@ async fn scan_blocks(
                     let amount: i64 = outputs.iter().filter(|o|Some(hex::encode(o.recipient_raw))==invoice.orchard_receiver_hex).map(|o|o.amount_zatoshis as i64).sum();
                     if amount>0 {
                         let mut totals=HashMap::new(); totals.insert(id,(invoice,amount));
-                        invoice_detection::apply_mempool_invoice_totals(pool,webhook_http,config,&txid,&totals).await?;
+                        invoice_detection::apply_mempool_invoice_totals(pool,webhook_http,config,&txid,None,&totals).await?;
                     }
                 }
             }
@@ -647,6 +765,11 @@ async fn scan_blocks(
                 );
             }
         }
+        // On failure the checkpoint stays put, so health reports the scanner as behind.
+        if progress.parsed_at.is_none_or(|at| at.elapsed() >= PARSER_PROBE_INTERVAL) {
+            probe_parser(http, &config.cipherscan_api_url, current_height).await?;
+            progress.parsed_at = Some(Instant::now());
+        }
         *last_height.write().await = Some(current_height);
         metrics::global().set_last_block_height(current_height);
         if let Err(e) =
@@ -654,7 +777,7 @@ async fn scan_blocks(
         {
             tracing::warn!(error = %e, "Failed to persist last_height");
         }
-        return Ok(());
+        return Ok(None);
     }
 
     // When items exist, only scan from the oldest relevant creation time.
@@ -712,15 +835,19 @@ async fn scan_blocks(
 
         let merchants = crate::merchants::get_all_merchants(pool, &config.encryption_key).await?;
         let cached_keys = refresh_key_cache(key_cache, &merchants, config.fee_ufvk.as_deref());
-        let block_txids =
-            blocks::fetch_block_txids(http, &config.cipherscan_api_url, start_height, batch_end)
-                .await?;
+        let scanned_blocks =
+            blocks::fetch_blocks(http, &config.cipherscan_api_url, start_height, batch_end).await?;
 
         let block_invoice_index = matching::InvoiceIndex::build(&pending);
 
         let campaign_addresses = active_campaigns;
 
-        for txid in &block_txids {
+        let tip = scanned_blocks.last().map(|b| b.time);
+        let block_txs: Vec<(String, Option<OffsetDateTime>)> = scanned_blocks
+            .into_iter()
+            .flat_map(|b| b.txids.into_iter().map(move |txid| (txid, b.time)))
+            .collect();
+        for (txid, block_time) in &block_txs {
             // Block processing is independent of the mempool cache. On failure,
             // leave the checkpoint unchanged so the entire batch can be retried.
             let raw_hex = mempool::fetch_raw_tx(http, &config.cipherscan_api_url, txid).await?;
@@ -754,15 +881,23 @@ async fn scan_blocks(
                 }
             }
 
+            let sent_at = block_time.map(|mined_at| mined_at - PAYMENT_GRACE);
+            let price_time = sent_at.unwrap_or_else(crate::timefmt::now);
             for (invoice_id, (invoice, tx_total)) in &invoice_totals {
-        if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid).await? { continue; }
+        if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid, price_time).await? { continue; }
                 if invoice_detection::is_dust(pool, invoice, txid, *tx_total).await? {
                     tracing::debug!(invoice_id, tx_total, "Ignoring dust payment in block");
                     continue;
                 }
+                if let Some(sent_at) = sent_at {
+                    if !invoices::accepts_payment_sent_at(pool, invoice_id, sent_at).await? {
+                        tracing::debug!(invoice_id, "Ignoring payment mined after expiry");
+                        continue;
+                    }
+                }
 
                 let new_received =
-                    invoices::record_payment(pool, invoice_id, txid, *tx_total).await?;
+                    invoices::record_payment(pool, invoice_id, txid, *tx_total, price_time).await?;
 
                 let min = invoice.minimum_payment_zatoshis();
 
@@ -798,6 +933,11 @@ async fn scan_blocks(
 
             seen.write().await.insert(txid.clone(), Instant::now());
         }
+
+        progress.parsed_at = Some(Instant::now());
+        if let Some(time) = tip {
+            progress.tip = Some((batch_end, time.unwrap_or_else(crate::timefmt::now)));
+        }
     }
 
     // Always persist height progress — even when idle, keeps the scanner near chain tip
@@ -810,7 +950,21 @@ async fn scan_blocks(
     {
         tracing::warn!(error = %e, "Failed to persist last_height");
     }
-    Ok(())
+    if batch_end < current_height {
+        return Ok(None);
+    }
+    let tip_time = match progress.tip {
+        Some((height, time)) if height == current_height => time,
+        // Nothing new to scan since a restart: only the tip's time is missing.
+        _ => {
+            let tip = blocks::fetch_block(http, &config.cipherscan_api_url, current_height).await?;
+            let time = tip.time.unwrap_or_else(crate::timefmt::now);
+            progress.tip = Some((current_height, time));
+            time
+        }
+    };
+    // Miners set block times, so one may be slightly ahead of the clock.
+    Ok(Some(tip_time.min(crate::timefmt::now())))
 }
 
 /// Add a donation invoice to its campaign total once; flag and total commit together.
@@ -1377,6 +1531,11 @@ async fn try_detect_fee(pool: &SqlitePool, config: &Config, raw_hex: &str, invoi
 }
 
 #[cfg(test)]
+mod stall_tests;
+#[cfg(test)]
+pub(crate) use nu7_block_scan_tests::config as test_config;
+
+#[cfg(test)]
 mod payment_confirmation_tests {
     use super::*;
     use std::io::{Read, Write};
@@ -1385,10 +1544,10 @@ mod payment_confirmation_tests {
         let pool = crate::repair_tests::pool().await;
         crate::repair_tests::merchant(&pool, "a").await;
         crate::repair_tests::invoice(&pool, "one", "a").await;
-        invoices::record_payment(&pool, "one", "first", 400)
+        invoices::record_payment(&pool, "one", "first", 400, crate::timefmt::now())
             .await
             .unwrap();
-        invoices::record_payment(&pool, "one", "second", 600)
+        invoices::record_payment(&pool, "one", "second", 600, crate::timefmt::now())
             .await
             .unwrap();
         invoices::mark_detected(&pool, "one", "second", 1000)
@@ -1540,7 +1699,7 @@ mod nu7_block_scan_tests {
         base
     }
 
-    fn config(api_url: String) -> Config {
+    pub(crate) fn config(api_url: String) -> Config {
         Config {
             database_url: "sqlite::memory:".into(),
             cipherscan_api_url: api_url,
@@ -1612,6 +1771,7 @@ mod nu7_block_scan_tests {
             &last_height,
             &mut key_cache,
             &prices,
+            &mut BlockProgress::default(),
         )
         .await
         .expect("scan of the NU7 activation block must succeed");
@@ -1632,7 +1792,7 @@ mod nu7_block_scan_tests {
         let http = reqwest::Client::new();
         let prices = PriceService::new(&config.coingecko_api_url, 60);
         let seen: SeenTxids = Arc::new(RwLock::new(HashMap::new()));
-        scan_blocks(&config, pool, &http, &http, &seen, last_height, &mut None, &prices)
+        scan_blocks(&config, pool, &http, &http, &seen, last_height, &mut None, &prices, &mut BlockProgress::default())
             .await
             .unwrap();
     }
@@ -1657,6 +1817,7 @@ mod nu7_block_scan_tests {
             &http,
             &config("http://127.0.0.1:9".into()),
             txid,
+            Some(crate::timefmt::now()),
             &totals,
         )
         .await
@@ -1669,7 +1830,7 @@ mod nu7_block_scan_tests {
     async fn detected_invoice_confirms_after_its_expiry_has_passed() {
         let pool = shop().await;
         crate::repair_tests::invoice(&pool, "inv", "m").await;
-        invoices::record_payment(&pool, "inv", "paid", 1000).await.unwrap();
+        invoices::record_payment(&pool, "inv", "paid", 1000, crate::timefmt::now()).await.unwrap();
         assert!(invoices::mark_detected(&pool, "inv", "paid", 1000).await.unwrap());
         sqlx::query("UPDATE invoices SET expires_at = '2020-01-01T00:00:00Z' WHERE id = 'inv'")
             .execute(&pool)
