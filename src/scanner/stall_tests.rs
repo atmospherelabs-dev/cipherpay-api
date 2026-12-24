@@ -375,3 +375,45 @@ async fn idle_scanner_reports_blocks_it_cannot_parse() {
     assert_eq!(*shop.last_height.read().await, Some(HEIGHT + 1));
     assert_eq!(shop.requests("/v1/transactions/coinbase/raw").await, before + 1);
 }
+
+/// A cross-chain quote locks the price until the invoice deadline. The buyer may still pay
+/// ZEC directly until then, whenever the scanner gets to read it.
+#[tokio::test]
+async fn direct_payment_on_a_crosschain_invoice_is_judged_by_when_it_was_sent() {
+    for (mined, expected) in [(62, ("detected", PAID)), (49, ("expired", 0))] {
+        let mut shop = Shop::new().await;
+        shop.invoice(ago(60)).await;
+        sqlx::raw_sql(
+            "UPDATE invoices SET exact_payment = 1;
+             INSERT INTO crosschain_attempts (invoice_id, state, price_expires_at)
+             SELECT id, 'CREATING', expires_at FROM invoices;",
+        )
+        .execute(&shop.pool)
+        .await
+        .unwrap();
+        shop.mine(HEIGHT, ago(mined), vec!["coinbase", "payment"]).await;
+        shop.mine(HEIGHT + 1, now(), vec!["coinbase"]).await;
+        shop.scan_mempool().await.unwrap();
+        shop.scan_blocks().await.unwrap();
+        let (status, received) = shop.status().await;
+        assert_eq!((status.as_str(), received), expected, "mined {mined} min ago");
+    }
+}
+
+/// Recovery keeps an invoice open for the provider's delivery, long after its price expired.
+#[tokio::test]
+async fn reopened_crosschain_invoice_still_refuses_a_late_direct_payment() {
+    let mut shop = Shop::new().await;
+    shop.invoice(now() + Duration::hours(24)).await;
+    sqlx::query("INSERT INTO crosschain_attempts (invoice_id, state, price_expires_at) VALUES ('inv', 'CREATING', ?)")
+        .bind(ago(60).format_z())
+        .execute(&shop.pool)
+        .await
+        .unwrap();
+    shop.chain.write().await.mempool = vec!["payment"];
+    shop.scan_mempool().await.unwrap();
+    assert_eq!(shop.status().await, pending());
+    shop.mine(HEIGHT, now(), vec!["coinbase", "payment"]).await;
+    shop.scan_blocks().await.unwrap();
+    assert_eq!(shop.status().await, pending());
+}

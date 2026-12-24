@@ -372,14 +372,16 @@ pub async fn mark_underpaid(
 /// If this txid was already recorded for this invoice, the INSERT is ignored
 /// and the existing total is returned unchanged — preventing double-counting
 /// after scanner restarts or seen_txids eviction.
+/// `sent_at` is the earliest the transaction may have been sent.
 /// Returns the new total received_zatoshis.
 pub async fn record_payment(
     pool: &SqlitePool,
     invoice_id: &str,
     txid: &str,
     zatoshis: i64,
+    sent_at: crate::timefmt::OffsetDateTime,
 ) -> anyhow::Result<i64> {
-    if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid).await? {
+    if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid, sent_at).await? {
         return Ok(sqlx::query_scalar("SELECT received_zatoshis FROM invoices WHERE id=?").bind(invoice_id).fetch_one(pool).await?);
     }
     let result = sqlx::query(

@@ -90,9 +90,10 @@ pub(super) async fn apply_mempool_invoice_totals(
     invoice_totals: &InvoiceTotals,
 ) -> anyhow::Result<Vec<String>> {
     let mut newly_detected = Vec::new();
+    let price_time = sent_at.unwrap_or_else(crate::timefmt::now);
 
     for (invoice_id, (invoice, tx_total)) in invoice_totals {
-        if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid).await? { continue; }
+        if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid, price_time).await? { continue; }
         if is_dust(pool, invoice, txid, *tx_total).await? {
             tracing::debug!(invoice_id, tx_total, "Ignoring dust payment");
             continue;
@@ -104,7 +105,7 @@ pub(super) async fn apply_mempool_invoice_totals(
             }
         }
 
-        let new_received = invoices::record_payment(pool, invoice_id, txid, *tx_total).await?;
+        let new_received = invoices::record_payment(pool, invoice_id, txid, *tx_total, price_time).await?;
 
         let min = invoice.minimum_payment_zatoshis();
 

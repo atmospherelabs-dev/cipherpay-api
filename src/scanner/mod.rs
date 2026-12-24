@@ -881,14 +881,15 @@ async fn scan_blocks(
                 }
             }
 
+            let sent_at = block_time.map(|mined_at| mined_at - PAYMENT_GRACE);
+            let price_time = sent_at.unwrap_or_else(crate::timefmt::now);
             for (invoice_id, (invoice, tx_total)) in &invoice_totals {
-        if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid).await? { continue; }
+        if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid, price_time).await? { continue; }
                 if invoice_detection::is_dust(pool, invoice, txid, *tx_total).await? {
                     tracing::debug!(invoice_id, tx_total, "Ignoring dust payment in block");
                     continue;
                 }
-                if let Some(mined_at) = *block_time {
-                    let sent_at = mined_at - PAYMENT_GRACE;
+                if let Some(sent_at) = sent_at {
                     if !invoices::accepts_payment_sent_at(pool, invoice_id, sent_at).await? {
                         tracing::debug!(invoice_id, "Ignoring payment mined after expiry");
                         continue;
@@ -896,7 +897,7 @@ async fn scan_blocks(
                 }
 
                 let new_received =
-                    invoices::record_payment(pool, invoice_id, txid, *tx_total).await?;
+                    invoices::record_payment(pool, invoice_id, txid, *tx_total, price_time).await?;
 
                 let min = invoice.minimum_payment_zatoshis();
 
@@ -1543,10 +1544,10 @@ mod payment_confirmation_tests {
         let pool = crate::repair_tests::pool().await;
         crate::repair_tests::merchant(&pool, "a").await;
         crate::repair_tests::invoice(&pool, "one", "a").await;
-        invoices::record_payment(&pool, "one", "first", 400)
+        invoices::record_payment(&pool, "one", "first", 400, crate::timefmt::now())
             .await
             .unwrap();
-        invoices::record_payment(&pool, "one", "second", 600)
+        invoices::record_payment(&pool, "one", "second", 600, crate::timefmt::now())
             .await
             .unwrap();
         invoices::mark_detected(&pool, "one", "second", 1000)
@@ -1829,7 +1830,7 @@ mod nu7_block_scan_tests {
     async fn detected_invoice_confirms_after_its_expiry_has_passed() {
         let pool = shop().await;
         crate::repair_tests::invoice(&pool, "inv", "m").await;
-        invoices::record_payment(&pool, "inv", "paid", 1000).await.unwrap();
+        invoices::record_payment(&pool, "inv", "paid", 1000, crate::timefmt::now()).await.unwrap();
         assert!(invoices::mark_detected(&pool, "inv", "paid", 1000).await.unwrap());
         sqlx::query("UPDATE invoices SET expires_at = '2020-01-01T00:00:00Z' WHERE id = 'inv'")
             .execute(&pool)
