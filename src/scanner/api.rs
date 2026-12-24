@@ -74,7 +74,7 @@ mod tests {
             (
                 "/v1/mempool",
                 200,
-                envelope(serde_json::json!({"transactions": [{"txid": "abc"}]})),
+                envelope(serde_json::json!({"count": 1, "transactions": [{"txid": "abc"}]})),
             ),
             (
                 "/v1/transactions/abc/raw",
@@ -116,7 +116,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             mempool::fetch_mempool_txids(&http, &base).await.unwrap(),
-            vec!["abc"]
+            (vec!["abc".to_string()], true)
         );
         assert_eq!(
             mempool::fetch_raw_tx(&http, &format!("{base}/v1/"), "abc")
@@ -178,6 +178,7 @@ mod tests {
         assert!(mempool::fetch_mempool_txids(&http, &base)
             .await
             .unwrap()
+            .0
             .is_empty());
     }
 }

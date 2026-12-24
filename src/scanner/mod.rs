@@ -28,9 +28,10 @@ const SEEN_TXID_EVICT_INTERVAL: u64 = 300; // run eviction every 5 minutes
 /// Longest a payment sent on time is expected to wait for a block. When only its block is
 /// known, a payment counts as on time if it was mined within this long after the deadline.
 const PAYMENT_GRACE: Duration = Duration::minutes(10);
-/// A tip older than this means the explorer has stopped following the chain (blocks are 25 s
-/// apart), so its mempool proves nothing about later payments.
-const MAX_TIP_AGE: Duration = Duration::minutes(5);
+/// The explorer may answer a mempool read from a cache up to this old.
+const MEMPOOL_CACHE_AGE: Duration = Duration::seconds(20);
+/// How long mempool reads are remembered while waiting for a block newer than them.
+const MEMPOOL_READS_KEPT: Duration = Duration::hours(1);
 /// How often an idle scanner parses transactions from the tip, and how many.
 const PARSER_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 const PARSER_PROBE_TXS: usize = 5;
@@ -46,18 +47,23 @@ struct BlockProgress {
 
 /// Deadlines before this moment can be enforced: every payment that met them was looked for.
 ///
-/// `mempool_read_at` must predate the read of the scanned tip, so a payment was either still
-/// in that mempool or already in a scanned block. Without a recent complete mempool read,
-/// scanned blocks alone settle deadlines `PAYMENT_GRACE` before the tip.
+/// A complete mempool read settles the deadlines before it once a block at least as recent has
+/// been scanned: a payment was either still in that mempool or already in a scanned block. A
+/// read newer than the tip proves nothing, because the explorer lists blocks later than its
+/// node drops their transactions from the mempool. Without a usable read, scanned blocks alone
+/// settle deadlines `PAYMENT_GRACE` before the tip.
 fn deadlines_covered(
-    mempool_read_at: Option<OffsetDateTime>,
+    mempool_reads: &[OffsetDateTime],
     tip_time: OffsetDateTime,
 ) -> OffsetDateTime {
     let by_blocks = tip_time - PAYMENT_GRACE;
-    match mempool_read_at {
-        Some(read_at) => by_blocks.max(read_at.min(tip_time + MAX_TIP_AGE)),
-        None => by_blocks,
-    }
+    let by_mempool = mempool_reads.iter().copied().filter(|read_at| *read_at <= tip_time).max();
+    by_mempool.map_or(by_blocks, |read_at| read_at.max(by_blocks))
+}
+
+fn remember_mempool_read(reads: &mut Vec<OffsetDateTime>, read_at: OffsetDateTime) {
+    reads.retain(|earlier| *earlier > read_at - MEMPOOL_READS_KEPT);
+    reads.push(read_at);
 }
 
 /// Pre-computed decryption keys for all merchants, refreshed when the merchant set changes.
@@ -117,9 +123,9 @@ pub async fn run(
     let mempool_webhook_http = webhook_http.clone();
     let mempool_seen = seen_txids.clone();
     let mempool_cb = circuit_breaker.clone();
-    // Start of the last mempool read in which every transaction could be checked.
-    let mempool_read_at: Arc<RwLock<Option<OffsetDateTime>>> = Default::default();
-    let block_mempool_read_at = mempool_read_at.clone();
+    // Recent mempool reads in which every transaction could be checked.
+    let mempool_reads: Arc<RwLock<Vec<OffsetDateTime>>> = Default::default();
+    let block_mempool_reads = mempool_reads.clone();
     let has_ws = ws_rx.is_some();
 
     let mempool_handle = tokio::spawn(async move {
@@ -175,8 +181,8 @@ pub async fn run(
                     let mempool_start = Instant::now();
                     match scan_mempool(&mempool_config, &mempool_pool, &mempool_http, &mempool_webhook_http, &mempool_seen, &mut unreadable, &mut key_cache).await {
                         Ok(complete) => {
-                            if complete.is_some() {
-                                *mempool_read_at.write().await = complete;
+                            if let Some(read_at) = complete {
+                                remember_mempool_read(&mut *mempool_reads.write().await, read_at);
                             }
                             mempool_cb.record_success();
                             metrics::global().set_last_mempool_scan_ms(mempool_start.elapsed().as_millis() as u64);
@@ -228,7 +234,7 @@ pub async fn run(
                 &last_height,
                 &mut key_cache,
                 &block_prices,
-                &block_mempool_read_at,
+                &block_mempool_reads,
                 &mut progress,
             )
             .await
@@ -347,8 +353,8 @@ fn spawn_payment_webhook(
     crate::webhooks::wake();
 }
 
-/// Returns when the read started if every listed transaction has been checked, or `None` if
-/// some could not be. Transactions the parser rejects are kept in `unreadable`: they are
+/// Returns the time the read vouches for if the whole mempool has been checked, or `None` if
+/// part of it could not be. Transactions the parser rejects are kept in `unreadable`: they are
 /// skipped and reported once, and do not stop the others from being checked.
 async fn scan_mempool(
     config: &Config,
@@ -359,7 +365,7 @@ async fn scan_mempool(
     unreadable: &mut HashSet<String>,
     key_cache: &mut Option<KeyCache>,
 ) -> anyhow::Result<Option<OffsetDateTime>> {
-    let read_at = crate::timefmt::now();
+    let read_at = crate::timefmt::now() - MEMPOOL_CACHE_AGE;
     let pending = invoices::get_pending_invoices(pool).await?;
     if pending.is_empty() {
         return Ok(Some(read_at));
@@ -373,7 +379,7 @@ async fn scan_mempool(
 
     let cached_keys = refresh_key_cache(key_cache, &merchants, fee_ufvk);
 
-    let mempool_txids = mempool::fetch_mempool_txids(http, &config.cipherscan_api_url).await?;
+    let (mempool_txids, all_listed) = mempool::fetch_mempool_txids(http, &config.cipherscan_api_url).await?;
     unreadable.retain(|txid| mempool_txids.contains(txid));
 
     let new_txids: Vec<String> = {
@@ -385,7 +391,7 @@ async fn scan_mempool(
     };
 
     if new_txids.is_empty() {
-        return Ok(unreadable.is_empty().then_some(read_at));
+        return Ok((all_listed && unreadable.is_empty()).then_some(read_at));
     }
 
     metrics::global().record_mempool_txs(new_txids.len() as u64);
@@ -434,7 +440,7 @@ async fn scan_mempool(
         seen.write().await.insert(txid.clone(), Instant::now());
     }
 
-    let complete = unreadable.is_empty() && raw_txs.len() == new_txids.len();
+    let complete = all_listed && unreadable.is_empty() && raw_txs.len() == new_txids.len();
     Ok(complete.then_some(read_at))
 }
 
@@ -474,7 +480,7 @@ async fn process_ws_mempool_tx(
         webhook_http,
         config,
         &push.txid,
-        Some(crate::timefmt::now()),
+        Some(push.received_at),
         &invoice_totals,
     )
     .await?;
@@ -585,11 +591,11 @@ async fn scan_blocks_and_expire(
     last_height: &Arc<RwLock<Option<u64>>>,
     key_cache: &mut Option<KeyCache>,
     price_service: &PriceService,
-    mempool_read_at: &RwLock<Option<OffsetDateTime>>,
+    mempool_reads: &RwLock<Vec<OffsetDateTime>>,
     progress: &mut BlockProgress,
 ) -> anyhow::Result<()> {
-    // Taken before the tip is read, see `deadlines_covered`.
-    let mempool_read_at = *mempool_read_at.read().await;
+    // Taken before the tip is read, in case a block time runs ahead of the clock.
+    let mempool_reads = mempool_reads.read().await.clone();
     let caught_up = scan_blocks(
         config,
         pool,
@@ -603,7 +609,7 @@ async fn scan_blocks_and_expire(
     )
     .await?;
     if let Some(tip_time) = caught_up {
-        invoices::expire_old_invoices(pool, deadlines_covered(mempool_read_at, tip_time)).await?;
+        invoices::expire_old_invoices(pool, deadlines_covered(&mempool_reads, tip_time)).await?;
     }
     Ok(())
 }

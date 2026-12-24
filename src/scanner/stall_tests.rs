@@ -18,6 +18,8 @@ struct Chain {
     tip: u64,
     blocks: HashMap<u64, TestBlock>,
     mempool: Vec<&'static str>,
+    /// Mempool transactions the explorer counts but does not list.
+    unlisted: usize,
     requested: Vec<String>,
 }
 
@@ -26,7 +28,7 @@ struct Shop {
     config: Config,
     chain: Arc<RwLock<Chain>>,
     last_height: Arc<RwLock<Option<u64>>>,
-    mempool_read_at: RwLock<Option<OffsetDateTime>>,
+    mempool_reads: RwLock<Vec<OffsetDateTime>>,
     progress: BlockProgress,
     unreadable: HashSet<String>,
     seen: SeenTxids,
@@ -64,7 +66,10 @@ async fn serve(chain: Arc<RwLock<Chain>>) -> String {
             let data = match path.trim_start_matches("/v1/") {
                 _ if chain.down => serde_json::Value::Null,
                 "network/blockchain-info" => serde_json::json!({ "blocks": chain.tip }),
-                "mempool" => serde_json::json!({ "transactions": tx_list(&chain.mempool) }),
+                "mempool" => serde_json::json!({
+                    "count": chain.mempool.len() + chain.unlisted,
+                    "transactions": tx_list(&chain.mempool),
+                }),
                 "transactions/payment" => serde_json::json!({ "confirmations": 3 }),
                 "transactions/payment/raw" => serde_json::json!({ "hex": payment }),
                 "transactions/unreadable/raw" => serde_json::json!({ "hex": unreadable }),
@@ -110,7 +115,7 @@ impl Shop {
             config,
             chain,
             last_height: Arc::new(RwLock::new(Some(HEIGHT - 1))),
-            mempool_read_at: RwLock::new(None),
+            mempool_reads: Default::default(),
             progress: BlockProgress::default(),
             unreadable: HashSet::new(),
             seen: Default::default(),
@@ -148,7 +153,7 @@ impl Shop {
             &self.last_height,
             &mut None,
             &prices,
-            &self.mempool_read_at,
+            &self.mempool_reads,
             &mut self.progress,
         )
         .await
@@ -167,8 +172,8 @@ impl Shop {
         )
         .await
         .unwrap();
-        if read.is_some() {
-            *self.mempool_read_at.write().await = read;
+        if let Some(read_at) = read {
+            remember_mempool_read(&mut *self.mempool_reads.write().await, read_at);
         }
         read
     }
@@ -260,6 +265,40 @@ async fn invoices_do_not_expire_on_a_frozen_tip() {
     assert_eq!(shop.status().await, ("expired".into(), 0));
 }
 
+/// The explorer lists a block a while after its transactions have left the mempool.
+#[tokio::test]
+async fn payment_in_a_block_the_explorer_has_not_listed_yet_is_credited() {
+    let mut shop = Shop::new().await;
+    shop.invoice(ago(2)).await;
+    shop.mine(HEIGHT, ago(4), vec!["coinbase"]).await;
+    shop.scan_mempool().await.unwrap();
+    shop.scan_blocks().await.unwrap();
+    assert_eq!(shop.status().await, pending(), "the tip is older than the mempool read");
+    shop.mine(HEIGHT + 1, ago(3), vec!["coinbase", "payment"]).await;
+    shop.mine(HEIGHT + 2, now(), vec!["coinbase"]).await;
+    shop.scan_blocks().await.unwrap();
+    assert_eq!(shop.status().await, ("detected".into(), PAID));
+}
+
+#[tokio::test]
+async fn a_truncated_mempool_list_does_not_settle_a_deadline() {
+    let mut shop = Shop::new().await;
+    shop.invoice(ago(1)).await;
+    shop.chain.write().await.unlisted = 1;
+    assert_eq!(shop.scan_mempool().await, None);
+    shop.scan_blocks().await.unwrap();
+    assert_eq!(shop.status().await, pending());
+}
+
+#[test]
+fn deadlines_are_covered_up_to_the_last_read_older_than_the_tip() {
+    let tip = now();
+    let at = |seconds: i64| tip + Duration::seconds(seconds);
+    assert_eq!(deadlines_covered(&[at(-60), at(-30), at(1)], tip), at(-30));
+    assert_eq!(deadlines_covered(&[at(1)], tip), tip - PAYMENT_GRACE);
+    assert_eq!(deadlines_covered(&[], tip), tip - PAYMENT_GRACE);
+}
+
 #[tokio::test]
 async fn deadline_waits_for_a_mempool_read_or_for_enough_blocks() {
     let mut shop = Shop::new().await;
@@ -302,18 +341,21 @@ async fn block_scan_still_stops_at_an_unreadable_transaction() {
 }
 
 #[tokio::test]
-async fn payment_pushed_after_the_deadline_is_ignored() {
-    let shop = Shop::new().await;
-    shop.invoice(ago(1)).await;
-    let push = ws::MempoolPush {
-        txid: "payment".into(),
-        raw_hex: decrypt::tests::payment_to_test_merchant().0,
-    };
-    let http = reqwest::Client::new();
-    process_ws_mempool_tx(&shop.config, &shop.pool, &http, &http, &push, &mut None)
-        .await
-        .unwrap();
-    assert_eq!(shop.status().await, pending());
+async fn pushed_payment_is_judged_by_when_it_arrived() {
+    for (received_at, expected) in [(ago(0), pending()), (ago(2), ("detected".into(), PAID))] {
+        let shop = Shop::new().await;
+        shop.invoice(ago(1)).await;
+        let push = ws::MempoolPush {
+            txid: "payment".into(),
+            raw_hex: decrypt::tests::payment_to_test_merchant().0,
+            received_at,
+        };
+        let http = reqwest::Client::new();
+        process_ws_mempool_tx(&shop.config, &shop.pool, &http, &http, &push, &mut None)
+            .await
+            .unwrap();
+        assert_eq!(shop.status().await, expected);
+    }
 }
 
 #[tokio::test]
