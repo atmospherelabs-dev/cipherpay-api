@@ -1,5 +1,6 @@
 use std::net::{IpAddr, ToSocketAddrs};
 use zcash_address::ZcashAddress;
+use zcash_protocol::PoolType;
 
 pub struct ValidationError {
     pub field: String,
@@ -181,15 +182,27 @@ pub fn validate_viewing_key_network(
     Ok(())
 }
 
+/// Validates an address we will be asked to send ZEC to, such as a refund address.
+/// Sapling has been closed to deposits since NU8, so an address that can only receive
+/// there is refused, including a unified address with no other usable receiver.
 pub fn validate_zcash_address(field: &str, addr: &str) -> Result<(), ValidationError> {
     validate_length(field, addr, 500)?;
 
-    ZcashAddress::try_from_encoded(addr).map_err(|_| {
+    let parsed = ZcashAddress::try_from_encoded(addr).map_err(|_| {
         ValidationError::invalid(
             field,
             "must be a valid Zcash address (failed checksum/encoding validation)",
         )
     })?;
+
+    let open = [PoolType::TRANSPARENT, PoolType::ORCHARD, PoolType::IRONWOOD];
+    if parsed.can_receive_as(PoolType::SAPLING) && !open.iter().any(|p| parsed.can_receive_as(*p)) {
+        return Err(ValidationError::invalid(
+            field,
+            "Sapling-only addresses can no longer receive ZEC. Use a unified (u1) address \
+             with an Orchard receiver, or a transparent (t1) address",
+        ));
+    }
 
     Ok(())
 }
@@ -327,6 +340,37 @@ mod tests {
         assert!(validate_zcash_address("addr", "").is_err());
         // A properly encoded t-address would pass; we verify the crate rejects garbage
         assert!(validate_zcash_address("addr", "t1000000000000000000000000000000000").is_err());
+    }
+
+    #[test]
+    fn sapling_only_addresses_are_refused() {
+        use zcash_address::unified::{Address, Encoding, Receiver, Revision, Uitem};
+        use zcash_address::ToAddress;
+        use zcash_protocol::consensus::NetworkType;
+
+        const RAW: [u8; 43] = [7; 43];
+        let unified = |receivers: Vec<Receiver>| {
+            let items = receivers.into_iter().map(Uitem::Data).collect();
+            Address::try_from_items(Revision::R0, items)
+                .unwrap()
+                .encode(&NetworkType::Main)
+        };
+        for addr in [
+            ZcashAddress::from_sapling(NetworkType::Main, RAW).encode(),
+            ZcashAddress::from_sapling(NetworkType::Test, RAW).encode(),
+            unified(vec![Receiver::Sapling(RAW)]),
+        ] {
+            let error = validate_zcash_address("refund_address", &addr).err().unwrap();
+            assert!(error.message.contains("can no longer receive ZEC"), "{}", error.message);
+        }
+        for addr in [
+            "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs".to_string(),
+            unified(vec![Receiver::Orchard(RAW)]),
+            unified(vec![Receiver::Sapling(RAW), Receiver::Orchard(RAW)]),
+            unified(vec![Receiver::P2pkh([7; 20]), Receiver::Sapling(RAW)]),
+        ] {
+            assert!(validate_zcash_address("refund_address", &addr).is_ok(), "{addr}");
+        }
     }
 
     #[test]

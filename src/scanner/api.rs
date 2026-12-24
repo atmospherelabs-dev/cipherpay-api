@@ -89,7 +89,9 @@ mod tests {
             (
                 "/v1/blocks/100",
                 200,
-                envelope(serde_json::json!({"transactions": [{"txid": "abc"}]})),
+                envelope(
+                    serde_json::json!({"timestamp": "1790662825", "transactions": [{"txid": "abc"}]}),
+                ),
             ),
             (
                 "/v1/transactions/abc",
@@ -124,10 +126,11 @@ mod tests {
         );
         assert_eq!(blocks::get_chain_height(&http, &base).await.unwrap(), 100);
         assert_eq!(
-            blocks::fetch_block_txids(&http, &base, 100, 100)
-                .await
-                .unwrap(),
-            vec!["abc"]
+            blocks::fetch_blocks(&http, &base, 100, 100).await.unwrap(),
+            vec![blocks::Block {
+                time: crate::timefmt::OffsetDateTime::from_unix_timestamp(1_790_662_825).ok(),
+                txids: vec!["abc".into()],
+            }]
         );
         assert!(blocks::check_tx_confirmed(&http, &base, "abc")
             .await

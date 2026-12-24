@@ -362,7 +362,7 @@ fn memo_bytes_to_text(memo_bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -569,8 +569,9 @@ mod tests {
         assert!(validate_raw_transaction(&raw[..raw.len() - 2]).is_err());
     }
 
-    #[test]
-    fn nu8_decrypts_both_pools_for_the_expected_invoice_receiver() {
+    /// A v7 transaction paying 1,234,567 (Orchard) plus 765,433 (Ironwood) zatoshis to one
+    /// receiver. Returns its hex, the merchant's UFVK and the receiver.
+    pub fn payment_to_test_merchant() -> (String, String, [u8; 43]) {
         use orchard::{
             bundle::Authorized,
             note::{ExtractedNoteCommitment, NoteVersion, RandomSeed, Rho},
@@ -644,7 +645,13 @@ mod tests {
         .unwrap();
         let mut bytes = vec![];
         tx.write(&mut bytes).unwrap();
-        let raw = hex::encode(bytes);
+        (hex::encode(bytes), ufvk, recipient.to_raw_address_bytes())
+    }
+
+    #[test]
+    fn nu8_decrypts_both_pools_for_the_expected_invoice_receiver() {
+        let (raw, ufvk, recipient) = payment_to_test_merchant();
+        let uivk = derive_uivk_from_ufvk(&ufvk).unwrap();
         let keys = prepare_keys(&uivk).unwrap();
         for outputs in [
             try_decrypt_with_keys(&raw, &keys).unwrap(),
@@ -656,7 +663,7 @@ mod tests {
             assert_eq!(outputs[1].amount_zatoshis, 765_433);
             for output in outputs {
                 assert_eq!(output.memo, "CP-TEST");
-                assert_eq!(output.recipient_raw, recipient.to_raw_address_bytes());
+                assert_eq!(output.recipient_raw, recipient);
             }
         }
     }

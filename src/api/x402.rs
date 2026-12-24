@@ -989,6 +989,18 @@ pub async fn settle_v2(
             }
         }
     }
+    // Checked before the payment is consumed, so the caller can retry with another address.
+    let refund_address = body.session.as_ref().and_then(|s| s.refund_address.as_deref());
+    if let Some(addr) = refund_address.filter(|a| !a.is_empty()) {
+        if let Err(e) = crate::validation::validate_zcash_address("refundAddress", addr) {
+            return HttpResponse::BadRequest().json(problem_details(
+                400,
+                "invalid-refund-address",
+                "Invalid Refund Address",
+                &e.message,
+            ));
+        }
+    }
     let (txid, amount, network) = match parse_settle_request(&body) {
         Ok(v) => v,
         Err(r) => return r,
@@ -1153,6 +1165,50 @@ pub async fn supported(config: web::Data<Config>) -> HttpResponse {
 #[cfg(test)]
 mod repair_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn settle_refuses_a_sapling_refund_address_before_using_the_payment() {
+        use actix_web::{test, App};
+        let pool = crate::repair_tests::pool().await;
+        crate::repair_tests::merchant(&pool, "a").await;
+        sqlx::query("UPDATE merchants SET api_key_hash = ?")
+            .bind(merchants::hash_key("cpay_sk_test"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(pool.clone()))
+                .app_data(web::Data::new(crate::scanner::test_config("http://127.0.0.1:9".into())))
+                .app_data(web::Data::new(reqwest::Client::new()))
+                .route("/settle", web::post().to(settle_v2)),
+        )
+        .await;
+        use zcash_address::ToAddress;
+        let sapling = zcash_address::ZcashAddress::from_sapling(
+            zcash_protocol::consensus::NetworkType::Test,
+            [7; 43],
+        )
+        .encode();
+        let request = test::TestRequest::post()
+            .uri("/settle")
+            .insert_header(("Authorization", "Bearer cpay_sk_test"))
+            .set_json(serde_json::json!({
+                "paymentPayload": {"payload": {"txid": "11".repeat(32)}},
+                "paymentRequirements": {"scheme": "exact", "network": "zcash:testnet", "amount": "1000"},
+                "session": {"refundAddress": sapling},
+            }))
+            .to_request();
+        let response = test::call_service(&app, request).await;
+        assert_eq!(response.status(), 400);
+        let body: serde_json::Value = test::read_body_json(response).await;
+        assert!(body.to_string().contains("can no longer receive ZEC"), "{body}");
+        let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(used, 0);
+    }
     #[tokio::test]
     async fn settlement_consumption_and_cache_are_tenant_bound() {
         let pool = crate::repair_tests::pool().await;
