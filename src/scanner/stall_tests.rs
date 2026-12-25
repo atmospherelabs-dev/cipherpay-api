@@ -76,7 +76,7 @@ async fn serve(chain: Arc<RwLock<Chain>>) -> String {
                 "transactions/coinbase/raw" => serde_json::json!({ "hex": coinbase }),
                 p => match p.strip_prefix("blocks/").map(|h| h.parse::<u64>().unwrap()) {
                     Some(h) => {
-                        let default = TestBlock { time: now(), txids: vec!["coinbase"] };
+                        let default = TestBlock { time: fresh(), txids: vec!["coinbase"] };
                         let block = chain.blocks.get(&h).unwrap_or(&default);
                         serde_json::json!({
                             "timestamp": block.time.unix_timestamp().to_string(),
@@ -178,6 +178,18 @@ impl Shop {
         read
     }
 
+    async fn push(&self, received_at: OffsetDateTime) {
+        let push = ws::MempoolPush {
+            txid: "payment".into(),
+            raw_hex: decrypt::tests::payment_to_test_merchant().0,
+            received_at,
+        };
+        let http = reqwest::Client::new();
+        process_ws_mempool_tx(&self.config, &self.pool, &http, &http, &push, &mut None)
+            .await
+            .unwrap();
+    }
+
     async fn status(&self) -> (String, i64) {
         let i = invoices::get_invoice(&self.pool, "inv").await.unwrap().unwrap();
         (i.status, i.received_zatoshis)
@@ -199,6 +211,11 @@ fn ago(minutes: i64) -> OffsetDateTime {
     now() - Duration::minutes(minutes)
 }
 
+/// Block time newer than every mempool read of the test.
+fn fresh() -> OffsetDateTime {
+    now() + Duration::seconds(30)
+}
+
 fn pending() -> (String, i64) {
     ("pending".into(), 0)
 }
@@ -208,7 +225,7 @@ async fn payment_made_on_time_during_an_outage_is_credited_after_it() {
     let mut shop = Shop::new().await;
     shop.invoice(ago(60)).await;
     shop.mine(HEIGHT, ago(62), vec!["coinbase", "payment"]).await;
-    shop.mine(HEIGHT + 1, now(), vec!["coinbase"]).await;
+    shop.mine(HEIGHT + 1, fresh(), vec!["coinbase"]).await;
 
     shop.chain.write().await.down = true;
     assert!(shop.scan_blocks().await.is_err());
@@ -229,7 +246,7 @@ async fn payment_mined_shortly_after_the_deadline_is_credited_but_a_late_one_is_
         let mut shop = Shop::new().await;
         shop.invoice(ago(60)).await;
         shop.mine(HEIGHT, ago(60 - mined_after), vec!["coinbase", "payment"]).await;
-        shop.mine(HEIGHT + 1, now(), vec!["coinbase"]).await;
+        shop.mine(HEIGHT + 1, fresh(), vec!["coinbase"]).await;
         shop.scan_mempool().await.unwrap();
         shop.scan_blocks().await.unwrap();
         let (status, received) = shop.status().await;
@@ -260,7 +277,7 @@ async fn invoices_do_not_expire_on_a_frozen_tip() {
     shop.scan_mempool().await.unwrap();
     shop.scan_blocks().await.unwrap();
     assert_eq!(shop.status().await, pending());
-    shop.mine(HEIGHT + 1, now(), vec!["coinbase"]).await;
+    shop.mine(HEIGHT + 1, fresh(), vec!["coinbase"]).await;
     shop.scan_blocks().await.unwrap();
     assert_eq!(shop.status().await, ("expired".into(), 0));
 }
@@ -275,7 +292,7 @@ async fn payment_in_a_block_the_explorer_has_not_listed_yet_is_credited() {
     shop.scan_blocks().await.unwrap();
     assert_eq!(shop.status().await, pending(), "the tip is older than the mempool read");
     shop.mine(HEIGHT + 1, ago(3), vec!["coinbase", "payment"]).await;
-    shop.mine(HEIGHT + 2, now(), vec!["coinbase"]).await;
+    shop.mine(HEIGHT + 2, fresh(), vec!["coinbase"]).await;
     shop.scan_blocks().await.unwrap();
     assert_eq!(shop.status().await, ("detected".into(), PAID));
 }
@@ -283,7 +300,7 @@ async fn payment_in_a_block_the_explorer_has_not_listed_yet_is_credited() {
 #[tokio::test]
 async fn a_truncated_mempool_list_does_not_settle_a_deadline() {
     let mut shop = Shop::new().await;
-    shop.invoice(ago(1)).await;
+    shop.invoice(ago(2)).await;
     shop.chain.write().await.unlisted = 1;
     assert_eq!(shop.scan_mempool().await, None);
     shop.scan_blocks().await.unwrap();
@@ -294,7 +311,7 @@ async fn a_truncated_mempool_list_does_not_settle_a_deadline() {
 fn deadlines_are_covered_up_to_the_last_read_older_than_the_tip() {
     let tip = now();
     let at = |seconds: i64| tip + Duration::seconds(seconds);
-    assert_eq!(deadlines_covered(&[at(-60), at(-30), at(1)], tip), at(-30));
+    assert_eq!(deadlines_covered(&[at(-60), at(-30), at(1)], tip), at(-30 - 20 - 60));
     assert_eq!(deadlines_covered(&[at(1)], tip), tip - PAYMENT_GRACE);
     assert_eq!(deadlines_covered(&[], tip), tip - PAYMENT_GRACE);
 }
@@ -302,7 +319,7 @@ fn deadlines_are_covered_up_to_the_last_read_older_than_the_tip() {
 #[tokio::test]
 async fn deadline_waits_for_a_mempool_read_or_for_enough_blocks() {
     let mut shop = Shop::new().await;
-    shop.invoice(ago(1)).await;
+    shop.invoice(ago(2)).await;
     shop.scan_blocks().await.unwrap();
     assert_eq!(shop.status().await, pending(), "the mempool was never read");
     shop.scan_mempool().await.unwrap();
@@ -340,22 +357,52 @@ async fn block_scan_still_stops_at_an_unreadable_transaction() {
     assert_eq!(shop.status().await, pending());
 }
 
+/// A payment can leave the mempool for a block mined just before the read, which the explorer
+/// lists only later. A tip older than the read must not settle the deadline.
 #[tokio::test]
-async fn pushed_payment_is_judged_by_when_it_arrived() {
-    for (received_at, expected) in [(ago(0), pending()), (ago(2), ("detected".into(), PAID))] {
+async fn payment_mined_between_the_tip_and_the_mempool_read_is_credited() {
+    let mut shop = Shop::new().await;
+    shop.invoice(ago(5)).await;
+    shop.mine(HEIGHT, now() - Duration::seconds(10), vec!["coinbase"]).await;
+    shop.scan_mempool().await.unwrap();
+    shop.scan_blocks().await.unwrap();
+    assert_eq!(shop.status().await, pending());
+    shop.mine(HEIGHT + 1, now() - Duration::seconds(5), vec!["coinbase", "payment"]).await;
+    shop.scan_blocks().await.unwrap();
+    assert_eq!(shop.status().await, ("detected".into(), PAID));
+}
+
+#[tokio::test]
+async fn pushed_payment_may_arrive_shortly_after_the_deadline() {
+    for (seconds_late, expected) in [
+        (-5, ("detected".into(), PAID)),
+        (5, ("detected".into(), PAID)),
+        (55, ("detected".into(), PAID)),
+        (65, pending()),
+    ] {
         let shop = Shop::new().await;
-        shop.invoice(ago(1)).await;
-        let push = ws::MempoolPush {
-            txid: "payment".into(),
-            raw_hex: decrypt::tests::payment_to_test_merchant().0,
-            received_at,
-        };
-        let http = reqwest::Client::new();
-        process_ws_mempool_tx(&shop.config, &shop.pool, &http, &http, &push, &mut None)
-            .await
-            .unwrap();
-        assert_eq!(shop.status().await, expected);
+        let deadline = ago(2);
+        shop.invoice(deadline).await;
+        shop.push(deadline + Duration::seconds(seconds_late)).await;
+        assert_eq!(shop.status().await, expected, "{seconds_late} s after the deadline");
     }
+}
+
+/// The blocks after the deadline may not include the payment yet.
+#[tokio::test]
+async fn invoice_stays_open_until_a_last_second_payment_had_time_to_arrive() {
+    let mut shop = Shop::new().await;
+    shop.invoice(now() - Duration::seconds(45)).await;
+    shop.scan_mempool().await.unwrap();
+    shop.scan_blocks().await.unwrap();
+    assert_eq!(shop.status().await, pending());
+
+    shop.push(now()).await;
+    assert_eq!(shop.status().await, ("detected".into(), PAID));
+    shop.mine(HEIGHT + 1, fresh(), vec!["coinbase"]).await;
+    shop.scan_mempool().await.unwrap();
+    shop.scan_blocks().await.unwrap();
+    assert!(!shop.webhooks().await.contains(&"expired".to_string()));
 }
 
 #[tokio::test]
@@ -370,7 +417,7 @@ async fn idle_scanner_reports_blocks_it_cannot_parse() {
     shop.mine(HEIGHT, now(), vec!["coinbase"]).await;
     let before = shop.requests("/v1/transactions/coinbase/raw").await;
     shop.scan_blocks().await.unwrap();
-    shop.mine(HEIGHT + 1, now(), vec!["coinbase"]).await;
+    shop.mine(HEIGHT + 1, fresh(), vec!["coinbase"]).await;
     shop.scan_blocks().await.unwrap();
     assert_eq!(*shop.last_height.read().await, Some(HEIGHT + 1));
     assert_eq!(shop.requests("/v1/transactions/coinbase/raw").await, before + 1);
@@ -392,7 +439,7 @@ async fn direct_payment_on_a_crosschain_invoice_is_judged_by_when_it_was_sent() 
         .await
         .unwrap();
         shop.mine(HEIGHT, ago(mined), vec!["coinbase", "payment"]).await;
-        shop.mine(HEIGHT + 1, now(), vec!["coinbase"]).await;
+        shop.mine(HEIGHT + 1, fresh(), vec!["coinbase"]).await;
         shop.scan_mempool().await.unwrap();
         shop.scan_blocks().await.unwrap();
         let (status, received) = shop.status().await;

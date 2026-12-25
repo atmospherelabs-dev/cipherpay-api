@@ -28,6 +28,9 @@ const SEEN_TXID_EVICT_INTERVAL: u64 = 300; // run eviction every 5 minutes
 /// Longest a payment sent on time is expected to wait for a block. When only its block is
 /// known, a payment counts as on time if it was mined within this long after the deadline.
 const PAYMENT_GRACE: Duration = Duration::minutes(10);
+/// Longest a payment sent on time is expected to take to reach us through the mempool. A
+/// pushed payment that arrives within this long after the deadline counts as on time.
+const MEMPOOL_ARRIVAL_GRACE: Duration = Duration::seconds(60);
 /// The explorer may answer a mempool read from a cache up to this old.
 const MEMPOOL_CACHE_AGE: Duration = Duration::seconds(20);
 /// How long mempool reads are remembered while waiting for a block newer than them.
@@ -47,18 +50,20 @@ struct BlockProgress {
 
 /// Deadlines before this moment can be enforced: every payment that met them was looked for.
 ///
-/// A complete mempool read settles the deadlines before it once a block at least as recent has
-/// been scanned: a payment was either still in that mempool or already in a scanned block. A
-/// read newer than the tip proves nothing, because the explorer lists blocks later than its
-/// node drops their transactions from the mempool. Without a usable read, scanned blocks alone
-/// settle deadlines `PAYMENT_GRACE` before the tip.
+/// A complete mempool read settles the deadlines whose payments had time to reach it, once a
+/// block at least as recent as the read has been scanned: a payment was either still in that
+/// mempool or already in a scanned block. A read newer than the tip proves nothing, because the
+/// explorer lists blocks later than its node drops their transactions from the mempool. Without
+/// a usable read, scanned blocks alone settle deadlines `PAYMENT_GRACE` before the tip.
 fn deadlines_covered(
     mempool_reads: &[OffsetDateTime],
     tip_time: OffsetDateTime,
 ) -> OffsetDateTime {
     let by_blocks = tip_time - PAYMENT_GRACE;
     let by_mempool = mempool_reads.iter().copied().filter(|read_at| *read_at <= tip_time).max();
-    by_mempool.map_or(by_blocks, |read_at| read_at.max(by_blocks))
+    by_mempool.map_or(by_blocks, |read_at| {
+        (read_at - MEMPOOL_CACHE_AGE - MEMPOOL_ARRIVAL_GRACE).max(by_blocks)
+    })
 }
 
 fn remember_mempool_read(reads: &mut Vec<OffsetDateTime>, read_at: OffsetDateTime) {
@@ -353,7 +358,7 @@ fn spawn_payment_webhook(
     crate::webhooks::wake();
 }
 
-/// Returns the time the read vouches for if the whole mempool has been checked, or `None` if
+/// Returns when the mempool was read if the whole of it has been checked, or `None` if
 /// part of it could not be. Transactions the parser rejects are kept in `unreadable`: they are
 /// skipped and reported once, and do not stop the others from being checked.
 async fn scan_mempool(
@@ -365,7 +370,7 @@ async fn scan_mempool(
     unreadable: &mut HashSet<String>,
     key_cache: &mut Option<KeyCache>,
 ) -> anyhow::Result<Option<OffsetDateTime>> {
-    let read_at = crate::timefmt::now() - MEMPOOL_CACHE_AGE;
+    let read_at = crate::timefmt::now();
     let pending = invoices::get_pending_invoices(pool).await?;
     if pending.is_empty() {
         return Ok(Some(read_at));
@@ -407,7 +412,7 @@ async fn scan_mempool(
     let invoice_index = matching::InvoiceIndex::build(&pending);
 
     // How long these transactions have been waiting is unknown.
-    let sent_at = read_at - PAYMENT_GRACE;
+    let sent_at = read_at - MEMPOOL_CACHE_AGE - PAYMENT_GRACE;
 
     for (txid, raw_hex) in &raw_txs {
         let invoice_totals = match invoice_detection::collect_mempool_invoice_totals(
@@ -480,7 +485,7 @@ async fn process_ws_mempool_tx(
         webhook_http,
         config,
         &push.txid,
-        Some(push.received_at),
+        Some(push.received_at - MEMPOOL_ARRIVAL_GRACE),
         &invoice_totals,
     )
     .await?;
