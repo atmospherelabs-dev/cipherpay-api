@@ -227,15 +227,19 @@ pub async fn payment_request(
                 .json(serde_json::json!({"error": "Internal error"}));
         }
     };
-    let flags = sqlx::query_as::<_, (bool, bool)>(
+    // `invoice_payments` is written before the invoice's own totals and status, so
+    // it is what shows a payment that is being recorded right now.
+    let flags = sqlx::query_as::<_, (bool, bool, bool, bool)>(
         "SELECT expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now'),
-                EXISTS(SELECT 1 FROM crosschain_attempts WHERE invoice_id = invoices.id)
+                expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now','+30 seconds'),
+                EXISTS(SELECT 1 FROM crosschain_attempts WHERE invoice_id = invoices.id),
+                EXISTS(SELECT 1 FROM invoice_payments WHERE invoice_id = invoices.id)
          FROM invoices WHERE id = ?",
     )
     .bind(&inv.id)
     .fetch_one(pool.get_ref())
     .await;
-    let (unexpired, crosschain_started) = match flags {
+    let (unexpired, time_to_pay, crosschain_started, payment_recorded) = match flags {
         Ok(f) => f,
         Err(e) => {
             tracing::error!(error = %e, "Failed to read payment request state");
@@ -255,10 +259,18 @@ pub async fn payment_request(
         &inv.status,
         unexpired,
         inv.received_zatoshis,
-        inv.detected_txid.is_some(),
+        inv.detected_txid.is_some() || payment_recorded,
         crosschain_started,
     );
-    if reason.is_none() && outputs.is_none() {
+    // Leave a payer time to sign and broadcast before the deadline.
+    if reason.is_none() && !time_to_pay {
+        reason = Some("expiring");
+    }
+    // The scanner reads only Orchard and Ironwood outputs. Money sent to any other
+    // kind of address would never be credited.
+    if reason.is_none()
+        && (outputs.is_none() || invoices::matching::orchard_receiver(&inv.payment_address).is_none())
+    {
         reason = Some("invalid_payment_request");
     }
     let payable = reason.is_none();
@@ -462,13 +474,14 @@ mod payment_request_tests {
         let pool = crate::repair_tests::pool().await;
         crate::repair_tests::merchant(&pool, "m").await;
         crate::repair_tests::invoice(&pool, "i", "m").await;
+        const UA: &str = "u1u4zdvtcrjt4cnffw3shrx440754g0mhr4a7fenck686tfr6rdqy9wu5v39ydpgm4ut37qnlh9kpw9fsp8wcwyu2y2r5stjhj0qwfnmrq";
         let uri = format!(
-            "zcash:?address=u1inv&amount=0.00001000&memo={}&address.1=u1fee&amount.1=0.00000100&memo.1={}",
+            "zcash:?address={UA}&amount=0.00001000&memo={}&address.1=u1fee&amount.1=0.00000100&memo.1={}",
             b64("CP-i"),
             b64("FEE-i")
         );
-        sqlx::query("UPDATE invoices SET payment_address='u1inv', zcash_uri=?, product_name='Ice', status='pending' WHERE id='i'")
-            .bind(&uri).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE invoices SET payment_address=?, zcash_uri=?, product_name='Ice', status='pending' WHERE id='i'")
+            .bind(UA).bind(&uri).execute(&pool).await.unwrap();
         let config = crate::config::Config::from_env().unwrap();
         let app = test::init_service(
             App::new()
@@ -490,6 +503,19 @@ mod payment_request_tests {
         assert!(body.get("checkout_token").is_none());
         assert!(!body.to_string().contains("refund_address\":\""));
 
+        // What the endpoint calls payable, the scanner must credit when sent now.
+        let now = crate::timefmt::now();
+        assert!(crate::crosschain::security::accepts_payment(&pool, "i", "tx", now).await.unwrap());
+        assert!(invoices::accepts_payment_sent_at(&pool, "i", now).await.unwrap());
+
+        // A payment row is written before the invoice's totals: not payable again.
+        sqlx::query("INSERT INTO invoice_payments (invoice_id, txid, zatoshis) VALUES ('i','tx',1000)")
+            .execute(&pool).await.unwrap();
+        let body: serde_json::Value = test::call_and_read_body_json(&app, get("/i")).await;
+        assert_eq!(body["not_payable_reason"], "payment_in_progress");
+        assert_eq!(body["outputs"].as_array().unwrap().len(), 0);
+        sqlx::query("DELETE FROM invoice_payments").execute(&pool).await.unwrap();
+
         // Memo codes are not accepted as lookup keys.
         assert_eq!(test::call_service(&app, get("/CP-i")).await.status(), 404);
 
@@ -502,6 +528,19 @@ mod payment_request_tests {
         assert_eq!(body["outputs"].as_array().unwrap().len(), 0);
         assert!(body["zcash_uri"].is_null());
         sqlx::query("DELETE FROM crosschain_attempts").execute(&pool).await.unwrap();
+
+        // An address the scanner cannot read is never offered for payment.
+        sqlx::query("UPDATE invoices SET payment_address='t1transparent', zcash_uri=replace(zcash_uri, ?, 't1transparent') WHERE id='i'")
+            .bind(UA).execute(&pool).await.unwrap();
+        let body: serde_json::Value = test::call_and_read_body_json(&app, get("/i")).await;
+        assert_eq!(body["not_payable_reason"], "invalid_payment_request");
+        sqlx::query("UPDATE invoices SET payment_address=?, zcash_uri=replace(zcash_uri, 't1transparent', ?) WHERE id='i'")
+            .bind(UA).bind(UA).execute(&pool).await.unwrap();
+
+        sqlx::query("UPDATE invoices SET expires_at=strftime('%Y-%m-%dT%H:%M:%SZ','now','+15 seconds') WHERE id='i'")
+            .execute(&pool).await.unwrap();
+        let body: serde_json::Value = test::call_and_read_body_json(&app, get("/i")).await;
+        assert_eq!(body["not_payable_reason"], "expiring");
 
         sqlx::query("UPDATE invoices SET expires_at='2000-01-01T00:00:00Z' WHERE id='i'")
             .execute(&pool).await.unwrap();
