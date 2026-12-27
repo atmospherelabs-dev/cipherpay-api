@@ -14,7 +14,7 @@ use uuid::Uuid;
 use amounts::MIN_FEE_ZEC;
 
 pub use amounts::{zatoshis_to_zec, zec_to_zatoshis};
-pub use queries::{get_invoice, get_invoice_by_memo, get_invoice_status, get_pending_invoices};
+pub use queries::{get_invoice, get_invoice_in, get_invoice_by_memo, get_invoice_status, get_pending_invoices};
 pub use types::{CreateInvoiceRequest, CreateInvoiceResponse, FeeConfig, Invoice, InvoiceStatus};
 
 fn generate_memo_code() -> String {
