@@ -25,7 +25,7 @@ struct Chain {
     /// Mempool transactions the explorer counts but does not list.
     unlisted: usize,
     requested: Vec<String>,
-    /// Serve the payment's bytes under every txid.
+    /// Serve another transaction's bytes under every txid: the payment's, except for the payment.
     swap_bytes: bool,
 }
 
@@ -81,7 +81,8 @@ async fn serve(chain: Arc<RwLock<Chain>>) -> String {
                     serde_json::json!({ "confirmations": 3 })
                 }
                 p if p.starts_with("transactions/") && chain.swap_bytes => {
-                    serde_json::json!({ "hex": payment_hex })
+                    let other = if p == raw(payment()) { coinbase } else { payment_hex.as_str() };
+                    serde_json::json!({ "hex": other })
                 }
                 p if p == raw(payment()) => serde_json::json!({ "hex": payment_hex }),
                 p if p == raw(UNREADABLE) => serde_json::json!({ "hex": unreadable }),
@@ -485,7 +486,7 @@ async fn bytes_of_another_transaction_credit_nothing_and_are_fetched_again() {
     shop.invoice(now() + Duration::minutes(30)).await;
     {
         let mut chain = shop.chain.write().await;
-        chain.mempool = vec![COINBASE];
+        chain.mempool = vec![COINBASE, payment()];
         chain.swap_bytes = true;
     }
     assert_eq!(shop.scan_mempool().await, None, "the read was not complete");
@@ -498,10 +499,28 @@ async fn bytes_of_another_transaction_credit_nothing_and_are_fetched_again() {
 
     shop.chain.write().await.swap_bytes = false;
     assert!(shop.scan_mempool().await.is_some());
+    assert_eq!(shop.status().await.1, PAID, "the mempool fetched it again");
     shop.scan_blocks().await.unwrap();
     assert_eq!(*shop.last_height.read().await, Some(HEIGHT));
     let (_, received) = shop.status().await;
     assert_eq!(received, PAID, "credited once");
+}
+
+/// A new install has no saved height. If its first scan fails, the retry must not start at
+/// the newer tip and skip the block.
+#[tokio::test]
+async fn a_failed_first_scan_does_not_skip_its_block() {
+    let mut shop = Shop::new().await;
+    shop.invoice(now() + Duration::minutes(30)).await;
+    *shop.last_height.write().await = None;
+    shop.mine(HEIGHT, now(), vec![payment()]).await;
+    shop.chain.write().await.swap_bytes = true;
+    assert!(shop.scan_blocks().await.is_err());
+
+    shop.chain.write().await.swap_bytes = false;
+    shop.mine(HEIGHT + 1, now(), vec![COINBASE]).await;
+    shop.scan_blocks().await.unwrap();
+    assert_eq!(shop.status().await.1, PAID);
 }
 
 #[tokio::test]

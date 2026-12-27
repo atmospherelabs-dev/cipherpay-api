@@ -757,11 +757,10 @@ async fn scan_blocks(
     let pending = invoices::get_pending_invoices(pool).await?;
 
     let persisted_start = {
-        let last = last_height.read().await;
-        match *last {
-            Some(h) => h + 1,
-            None => current_height,
-        }
+        // A first scan starts at the tip. Keep that start, so that if it fails the retry
+        // reads the same block and not only the ones after it.
+        let mut last = last_height.write().await;
+        *last.get_or_insert(current_height.saturating_sub(1)) + 1
     };
 
     let active_campaigns = crate::payment_links::get_active_campaign_addresses(pool)
