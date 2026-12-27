@@ -793,14 +793,14 @@ pub async fn rescan_fees(
         };
 
         if !matches!(crate::scanner::blocks::check_tx_confirmed(http.get_ref(),&config.cipherscan_api_url,txid).await,Ok(true)) { skipped+=1; continue; }
-        let raw_hex = match crate::scanner::mempool::fetch_raw_tx(
+        let tx = match crate::scanner::mempool::fetch_raw_tx(
             http.get_ref(),
             &config.cipherscan_api_url,
             txid,
         )
         .await
         {
-            Ok(hex) => hex,
+            Ok(tx) => tx,
             Err(e) => {
                 errors += 1;
                 tracing::debug!(invoice_id, txid, error = %e, "Rescan: failed to fetch raw tx");
@@ -809,25 +809,19 @@ pub async fn rescan_fees(
         };
 
         let fee_memo_prefix = format!("FEE-{}", invoice_id);
-        match crate::scanner::decrypt::try_decrypt_all_outputs(&raw_hex, &fee_ufvk) {
-            Ok(outputs) => {
-                let units: i64 = outputs.iter().filter(|o| o.memo == fee_memo_prefix).map(|o|o.amount_zatoshis as i64).sum();
-                if units>0 {
-                    if let Ok(()) = crate::billing::record_direct_receipt(pool.get_ref(), invoice_id, txid, units).await {
-                        collected += 1;
-                        details.push(serde_json::json!({
-                            "invoice_id": invoice_id,
-                            "txid": txid,
-                            "action": "collected",
-                        }));
-                    }
-                } else {
-                    skipped += 1;
-                }
+        let outputs = crate::scanner::decrypt::decrypt_all_outputs(&tx, &fee_ufvk);
+        let units: i64 = outputs.iter().filter(|o| o.memo == fee_memo_prefix).map(|o|o.amount_zatoshis as i64).sum();
+        if units>0 {
+            if let Ok(()) = crate::billing::record_direct_receipt(pool.get_ref(), invoice_id, txid, units).await {
+                collected += 1;
+                details.push(serde_json::json!({
+                    "invoice_id": invoice_id,
+                    "txid": txid,
+                    "action": "collected",
+                }));
             }
-            Err(_) => {
-                skipped += 1;
-            }
+        } else {
+            skipped += 1;
         }
     }
 
@@ -865,6 +859,7 @@ pub async fn scanner_metrics(req: actix_web::HttpRequest) -> actix_web::HttpResp
         "mempool_txs_checked": snap.mempool_txs_checked,
         "errors_last_hour": recent_errors,
         "total_errors": snap.total_errors,
+        "txid_mismatches": snap.txid_mismatches,
         "last_block_scan_ms": snap.last_block_scan_ms,
         "last_mempool_scan_ms": snap.last_mempool_scan_ms,
     });

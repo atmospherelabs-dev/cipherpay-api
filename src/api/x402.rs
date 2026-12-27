@@ -10,6 +10,10 @@ use crate::scanner::{decrypt, mempool};
 
 const SLIPPAGE_TOLERANCE: f64 = 0.995;
 
+/// Sent with a 502, never as "invalid payment", which would invite a second payment.
+pub(crate) const UNUSABLE_TRANSACTION_DATA: &str =
+    "The payment could not be checked because the explorer returned unusable transaction data. Retry later; do not send another payment.";
+
 #[derive(Debug, Deserialize)]
 pub struct VerifyRequest {
     pub txid: String,
@@ -82,6 +86,8 @@ pub async fn verify(
         }));
     }
 
+    let txid = body.txid.to_ascii_lowercase();
+
     if !body.expected_amount_zec.is_finite() || body.expected_amount_zec <= 0.0 {
         return HttpResponse::BadRequest().json(serde_json::json!({
             "error": "expected_amount_zec must be positive"
@@ -95,7 +101,7 @@ pub async fn verify(
     };
 
     if let Some(received_zatoshis) =
-        get_existing_verified(pool.get_ref(), &merchant.id, &body.txid, protocol).await
+        get_existing_verified(pool.get_ref(), &merchant.id, &txid, protocol).await
     {
         // Re-check amount against the current request to prevent replay across price tiers:
         // a $5 txid verified once must not pass as proof for a $500 resource.
@@ -138,7 +144,7 @@ pub async fn verify(
     if !crate::scanner::blocks::check_tx_confirmed(
         &http_client,
         &config.cipherscan_api_url,
-        &body.txid,
+        &txid,
     )
     .await
     .unwrap_or(false)
@@ -152,15 +158,21 @@ pub async fn verify(
         });
     }
 
-    let raw_hex =
-        match mempool::fetch_raw_tx(&http_client, &config.cipherscan_api_url, &body.txid).await {
-            Ok(hex) => hex,
+    let tx =
+        match mempool::fetch_raw_tx(&http_client, &config.cipherscan_api_url, &txid).await {
+            Ok(tx) => tx,
+            Err(mempool::FetchTxError::InvalidTx(e)) => {
+                tracing::warn!(txid = %txid, error = %e, "x402: explorer returned unusable transaction data");
+                return HttpResponse::BadGateway().json(serde_json::json!({
+                    "error": UNUSABLE_TRANSACTION_DATA
+                }));
+            }
             Err(e) => {
-                tracing::warn!(txid = %body.txid, error = %e, "x402: failed to fetch raw tx");
+                tracing::warn!(txid = %txid, error = %e, "x402: failed to fetch raw tx");
                 let resp = build_rejected(
                     &pool,
                     &merchant.id,
-                    &body.txid,
+                    &txid,
                     0,
                     previously_verified,
                     "Transaction not found",
@@ -171,29 +183,13 @@ pub async fn verify(
             }
         };
 
-    let outputs = match decrypt::try_decrypt_all_outputs_ivk(&raw_hex, &merchant.ufvk) {
-        Ok(o) => o,
-        Err(e) => {
-            tracing::warn!(txid = %body.txid, error = %e, "x402: decryption error");
-            let resp = build_rejected(
-                &pool,
-                &merchant.id,
-                &body.txid,
-                0,
-                previously_verified,
-                "Decryption failed",
-                protocol,
-            )
-            .await;
-            return HttpResponse::Ok().json(resp);
-        }
-    };
+    let outputs = decrypt::decrypt_all_outputs_ivk(&tx, &merchant.ufvk);
 
     if outputs.is_empty() {
         let resp = build_rejected(
             &pool,
             &merchant.id,
-            &body.txid,
+            &txid,
             0,
             previously_verified,
             "No outputs addressed to this merchant",
@@ -226,7 +222,7 @@ pub async fn verify(
     if total_zatoshis >= min_acceptable {
         let consumed = match pool.acquire().await {
             Ok(mut conn) => {
-                crate::sessions::consume_payment(&mut conn, &body.txid, "legacy-x402").await
+                crate::sessions::consume_payment(&mut conn, &txid, "legacy-x402").await
             }
             Err(e) => Err(e.into()),
         };
@@ -245,7 +241,7 @@ pub async fn verify(
         log_verification(
             &pool,
             &merchant.id,
-            &body.txid,
+            &txid,
             total_zatoshis,
             "verified",
             None,
@@ -268,7 +264,7 @@ pub async fn verify(
         log_verification(
             &pool,
             &merchant.id,
-            &body.txid,
+            &txid,
             total_zatoshis,
             "rejected",
             Some(&reason),
@@ -415,7 +411,7 @@ async fn get_existing_verified(
 ) -> Option<u64> {
     sqlx::query_scalar::<_, i64>(
         "SELECT amount_zatoshis FROM x402_verifications
-         WHERE merchant_id = ? AND txid = ? AND protocol = ? AND status = 'verified'
+         WHERE merchant_id = ? AND txid = ? COLLATE NOCASE AND protocol = ? AND status = 'verified'
          ORDER BY created_at DESC
          LIMIT 1",
     )
@@ -772,8 +768,19 @@ async fn verify_core_v2(
     {
         return Ok((false, Some("payment_not_confirmed".to_string()), 0));
     }
-    let raw_hex = match mempool::fetch_raw_tx(http_client, &config.cipherscan_api_url, txid).await {
-        Ok(hex) => hex,
+    let tx = match mempool::fetch_raw_tx(http_client, &config.cipherscan_api_url, txid).await {
+        Ok(tx) => tx,
+        Err(mempool::FetchTxError::InvalidTx(e)) => {
+            tracing::warn!(txid = %txid, error = %e, "x402 v2: explorer returned unusable transaction data");
+            return Err(HttpResponse::BadGateway()
+                .insert_header(("Content-Type", "application/problem+json"))
+                .json(problem_details(
+                    502,
+                    "transaction-data-unusable",
+                    "Transaction Data Unusable",
+                    UNUSABLE_TRANSACTION_DATA,
+                )));
+        }
         Err(e) => {
             tracing::warn!(txid = %txid, error = %e, "x402 v2: failed to fetch raw tx");
             log_verification(
@@ -790,23 +797,7 @@ async fn verify_core_v2(
         }
     };
 
-    let outputs = match decrypt::try_decrypt_all_outputs_ivk(&raw_hex, &merchant.ufvk) {
-        Ok(o) => o,
-        Err(e) => {
-            tracing::warn!(txid = %txid, error = %e, "x402 v2: decryption error");
-            log_verification(
-                pool,
-                &merchant.id,
-                txid,
-                0,
-                "rejected",
-                Some("Decryption failed"),
-                protocol,
-            )
-            .await;
-            return Ok((false, Some("invalid_transaction_state".to_string()), 0));
-        }
-    };
+    let outputs = decrypt::decrypt_all_outputs_ivk(&tx, &merchant.ufvk);
 
     if outputs.is_empty() {
         log_verification(
@@ -1317,5 +1308,142 @@ mod repair_tests {
             .set_json(serde_json::json!({"x402Version":2,"paymentPayload":{"x402Version":2,"payload":{"txid":"a".repeat(64)}},"paymentRequirements":{"scheme":"exact","network":"zcash:mainnet","asset":"ZEC","amount":"1000","payTo":"address","maxTimeoutSeconds":300}})).to_request();
         let response = actix_web::test::call_service(&app, req).await;
         assert_eq!(response.status(), actix_web::http::StatusCode::UNAUTHORIZED);
+    }
+
+    /// Explorer that calls every transaction confirmed and serves the same bytes for all of them.
+    async fn explorer(raw_hex: String) -> String {
+        let server = actix_web::HttpServer::new(move || {
+            let raw = serde_json::json!({"data": {"hex": raw_hex.clone()}, "meta": {}});
+            let status = serde_json::json!({"data": {"confirmations": 3}, "meta": {}});
+            actix_web::App::new()
+                .route("/v1/transactions/{txid}/raw", web::get().to(move || {
+                    let raw = raw.clone();
+                    async move { HttpResponse::Ok().json(raw) }
+                }))
+                .route("/v1/transactions/{txid}", web::get().to(move || {
+                    let status = status.clone();
+                    async move { HttpResponse::Ok().json(status) }
+                }))
+        })
+        .workers(1)
+        .bind("127.0.0.1:0")
+        .unwrap();
+        let base = format!("http://{}", server.addrs()[0]);
+        actix_web::rt::spawn(server.run());
+        base
+    }
+
+    const PAID: u64 = 2_000_000;
+
+    /// A merchant the test payment pays, with a session request for the same receiver.
+    async fn paid_merchant() -> (SqlitePool, String) {
+        let (_, ufvk, receiver) = crate::scanner::decrypt::tests::payment_to_test_merchant();
+        let derived = crate::addresses::derive_invoice_address(&ufvk, 7).unwrap();
+        assert_eq!(derived.orchard_receiver_hex, hex::encode(receiver));
+        let pool = crate::repair_tests::pool().await;
+        crate::repair_tests::merchant(&pool, "m").await;
+        sqlx::query("UPDATE merchants SET api_key_hash = ?, ufvk = ?, payment_address = ?")
+            .bind(merchants::hash_key("cpay_sk_test"))
+            .bind(&ufvk)
+            .bind(&derived.ua_string)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO session_requests (id, merchant_id, deposit_address, diversifier_index, expires_at) VALUES ('sr', 'm', ?, 7, '2099-01-01T00:00:00Z')")
+            .bind(&derived.ua_string)
+            .execute(&pool)
+            .await
+            .unwrap();
+        (pool, derived.ua_string)
+    }
+
+    async fn call(pool: &SqlitePool, api_url: &str, path: &str, txid: &str, pay_to: &str) -> (u16, serde_json::Value) {
+        use actix_web::{test, App};
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(pool.clone()))
+                .app_data(web::Data::new(crate::scanner::test_config(api_url.into())))
+                .app_data(web::Data::new(reqwest::Client::new()))
+                .route("/verify", web::post().to(verify))
+                .route("/v2/verify", web::post().to(verify_v2))
+                .route("/v2/settle", web::post().to(settle_v2))
+                .route("/sessions/open", web::post().to(crate::api::sessions::open)),
+        )
+        .await;
+        let body = match path {
+            "/verify" => serde_json::json!({"txid": txid, "expected_amount_zec": 0.02}),
+            "/sessions/open" => serde_json::json!({"txid": txid, "session_request_id": "sr"}),
+            _ => serde_json::json!({
+                "paymentPayload": {"x402Version": 2, "payload": {"txid": txid}},
+                "paymentRequirements": {
+                    "scheme": "exact", "network": "zcash:testnet", "asset": "ZEC",
+                    "amount": PAID.to_string(), "payTo": pay_to, "maxTimeoutSeconds": 60,
+                },
+            }),
+        };
+        let request = test::TestRequest::post()
+            .uri(path)
+            .insert_header(("Authorization", "Bearer cpay_sk_test"))
+            .set_json(body)
+            .to_request();
+        let response = test::call_service(&app, request).await;
+        let status = response.status().as_u16();
+        (status, test::read_body_json(response).await)
+    }
+
+    const ENDPOINTS: [&str; 4] = ["/verify", "/v2/verify", "/v2/settle", "/sessions/open"];
+
+    /// A real txid that pays someone else, served with the bytes of a payment to this merchant.
+    #[actix_web::test]
+    async fn bytes_that_do_not_match_the_txid_are_not_a_payment() {
+        let api = explorer(crate::scanner::decrypt::tests::payment_to_test_merchant().0).await;
+        for path in ENDPOINTS {
+            let (pool, pay_to) = paid_merchant().await;
+            let (status, body) = call(&pool, &api, path, &"ab".repeat(32), &pay_to).await;
+            assert_eq!(status, 502, "{path}: {body}");
+            assert!(body.to_string().contains("do not send another payment"), "{path}: {body}");
+            for table in ["payment_consumptions", "agent_sessions", "x402_verifications"] {
+                let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(rows, 0, "{path}: {table}");
+            }
+        }
+    }
+
+    #[actix_web::test]
+    async fn a_matching_payment_is_accepted_once_in_either_case() {
+        let api = explorer(crate::scanner::decrypt::tests::payment_to_test_merchant().0).await;
+        let txid = crate::scanner::decrypt::tests::payment_txid();
+        for path in ENDPOINTS {
+            let (pool, pay_to) = paid_merchant().await;
+            let (status, body) = call(&pool, &api, path, &txid.to_uppercase(), &pay_to).await;
+            let accepted = match path {
+                "/verify" => body["valid"] == true && body["received_zatoshis"] == PAID,
+                "/v2/verify" => body["isValid"] == true,
+                "/v2/settle" => body["success"] == true && body["transaction"] == txid,
+                _ => status == 201 && body["balance"] == PAID,
+            };
+            assert!(accepted, "{path}: {status} {body}");
+            if path == "/v2/verify" {
+                continue; // Read-only: it does not use the payment.
+            }
+            let (_, body) = call(&pool, &api, path, txid, &pay_to).await;
+            assert!(
+                body["valid"] != true && body["success"] != true && body["session_id"].is_null(),
+                "{path}: used twice: {body}"
+            );
+        }
+    }
+
+    /// Earlier versions logged v1 txids as they were typed.
+    #[tokio::test]
+    async fn a_txid_logged_in_upper_case_still_counts_as_verified() {
+        let pool = crate::repair_tests::pool().await;
+        crate::repair_tests::merchant(&pool, "m").await;
+        let txid = "ab".repeat(32);
+        log_verification(&pool, "m", &txid.to_uppercase(), 5, "verified", None, "x402").await;
+        assert_eq!(get_existing_verified(&pool, "m", &txid, "x402").await, Some(5));
     }
 }

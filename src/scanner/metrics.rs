@@ -15,6 +15,7 @@ pub struct ScannerMetrics {
     pub payments_detected: AtomicU64,
     pub mempool_txs_checked: AtomicU64,
     total_errors: AtomicU64,
+    txid_mismatches: AtomicU64,
     pub last_block_scan_ms: AtomicU64,
     pub last_mempool_scan_ms: AtomicU64,
     started_at: RwLock<Option<Instant>>,
@@ -31,6 +32,7 @@ impl ScannerMetrics {
             payments_detected: AtomicU64::new(0),
             mempool_txs_checked: AtomicU64::new(0),
             total_errors: AtomicU64::new(0),
+            txid_mismatches: AtomicU64::new(0),
             last_block_scan_ms: AtomicU64::new(0),
             last_mempool_scan_ms: AtomicU64::new(0),
             started_at: RwLock::new(None),
@@ -69,6 +71,11 @@ impl ScannerMetrics {
 
     pub fn record_mempool_txs(&self, count: u64) {
         self.mempool_txs_checked.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// The explorer returned bytes that do not hash to the txid they were served under.
+    pub fn record_txid_mismatch(&self) {
+        self.txid_mismatches.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_scan_error(&self, msg: &str) {
@@ -127,6 +134,7 @@ impl ScannerMetrics {
             payments_detected: self.payments_detected.load(Ordering::Relaxed),
             mempool_txs_checked: self.mempool_txs_checked.load(Ordering::Relaxed),
             total_errors: self.total_errors.load(Ordering::Relaxed),
+            txid_mismatches: self.txid_mismatches.load(Ordering::Relaxed),
             last_block_scan_ms: self.last_block_scan_ms.load(Ordering::Relaxed),
             last_mempool_scan_ms: self.last_mempool_scan_ms.load(Ordering::Relaxed),
         }
@@ -141,6 +149,7 @@ pub struct MetricsSnapshot {
     pub payments_detected: u64,
     pub mempool_txs_checked: u64,
     pub total_errors: u64,
+    pub txid_mismatches: u64,
     pub last_block_scan_ms: u64,
     pub last_mempool_scan_ms: u64,
 }

@@ -28,6 +28,7 @@ pub async fn open(
             "error": "Invalid txid format"
         }));
     }
+    let txid = body.txid.to_ascii_lowercase();
 
     if let Some(ref addr) = body.refund_address {
         if !addr.is_empty() {
@@ -37,7 +38,7 @@ pub async fn open(
         }
     }
 
-    if crate::sessions::txid_already_used(pool.get_ref(), &body.txid).await {
+    if crate::sessions::txid_already_used(pool.get_ref(), &txid).await {
         return HttpResponse::Conflict().json(serde_json::json!({
             "error": "This transaction has already been used to open a session"
         }));
@@ -115,7 +116,7 @@ pub async fn open(
     if !crate::scanner::blocks::check_tx_confirmed(
         &http_client,
         &config.cipherscan_api_url,
-        &body.txid,
+        &txid,
     )
     .await
     .unwrap_or(false)
@@ -123,26 +124,24 @@ pub async fn open(
         return HttpResponse::Conflict()
             .json(serde_json::json!({"error":"Deposit must have a blockchain confirmation"}));
     }
-    let raw_hex =
-        match mempool::fetch_raw_tx(&http_client, &config.cipherscan_api_url, &body.txid).await {
-            Ok(hex) => hex,
+    let tx =
+        match mempool::fetch_raw_tx(&http_client, &config.cipherscan_api_url, &txid).await {
+            Ok(tx) => tx,
+            Err(mempool::FetchTxError::InvalidTx(e)) => {
+                tracing::warn!(txid = %txid, error = %e, "session: explorer returned unusable transaction data");
+                return HttpResponse::BadGateway().json(serde_json::json!({
+                    "error": super::x402::UNUSABLE_TRANSACTION_DATA
+                }));
+            }
             Err(e) => {
-                tracing::warn!(txid = %body.txid, error = %e, "session: failed to fetch tx");
+                tracing::warn!(txid = %txid, error = %e, "session: failed to fetch tx");
                 return HttpResponse::BadRequest().json(serde_json::json!({
                     "error": "Transaction not found"
                 }));
             }
         };
 
-    let outputs = match decrypt::try_decrypt_all_outputs_ivk(&raw_hex, &merchant.ufvk) {
-        Ok(o) => o,
-        Err(e) => {
-            tracing::warn!(error = %e, "session: decryption failed");
-            return HttpResponse::BadRequest().json(serde_json::json!({
-                "error": "Could not decrypt transaction outputs for this merchant"
-            }));
-        }
-    };
+    let outputs = decrypt::decrypt_all_outputs_ivk(&tx, &merchant.ufvk);
 
     if outputs.is_empty() {
         return HttpResponse::BadRequest().json(serde_json::json!({
@@ -198,7 +197,7 @@ pub async fn open(
         body.session_request_id
             .as_deref()
             .expect("prepared request checked above"),
-        &body.txid,
+        &txid,
         total_zatoshis,
         body.refund_address.as_deref(),
     )

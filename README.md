@@ -244,6 +244,10 @@ See [`.env.example`](.env.example) for all options. Key settings:
 | `FEE_RATE` | Fee rate on confirmed payments (default: 0.01 = 1%) |
 | `FEE_ADDRESS` | Zcash address for fee settlement |
 
+### What the explorer is trusted for
+
+CipherPay reads the chain from the explorer in `ZECBLOCK_API_URL`. It checks that the bytes of every transaction it reads hash to the requested or announced txid, so the bytes of a different transaction are refused. It does not verify proofs, signatures or block inclusion, and it takes the confirmation count from the explorer. Whoever controls the explorer can still invent a transaction that pays a merchant's public address and report it as confirmed. If you host CipherPay yourself, use an explorer that you run or trust.
+
 ## Deployment
 
 Recommended: systemd + Caddy on a VPS.
