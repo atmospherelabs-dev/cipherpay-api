@@ -3,6 +3,14 @@ use sqlx::SqlitePool;
 use super::{Invoice, InvoiceStatus};
 
 pub async fn get_invoice(pool: &SqlitePool, id: &str) -> anyhow::Result<Option<Invoice>> {
+    get_invoice_in(pool, id).await
+}
+
+/// [`get_invoice`] inside a transaction, for reads that must agree with each other.
+pub async fn get_invoice_in(
+    db: impl sqlx::SqliteExecutor<'_>,
+    id: &str,
+) -> anyhow::Result<Option<Invoice>> {
     let row = sqlx::query_as::<_, Invoice>(
         "SELECT i.id, i.merchant_id, i.memo_code, i.product_id, i.product_name, i.size,
          i.price_eur, i.price_usd, i.currency, i.price_zec, i.zec_rate_at_creation,
@@ -22,7 +30,7 @@ pub async fn get_invoice(pool: &SqlitePool, id: &str) -> anyhow::Result<Option<I
          WHERE i.id = ?",
     )
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?;
 
     Ok(row)

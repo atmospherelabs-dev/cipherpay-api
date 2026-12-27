@@ -216,38 +216,37 @@ pub async fn payment_request(
 ) -> HttpResponse {
     use crate::invoices::payment_request as pr;
     let id = path.into_inner();
-    let inv = match invoices::get_invoice(pool.get_ref(), &id).await {
-        Ok(Some(inv)) => inv,
+    // One transaction, so that status, price, deadline and flags belong together
+    // even if the invoice is cancelled, repriced or paid meanwhile.
+    let read = async {
+        let mut tx = pool.begin().await?;
+        let inv = invoices::get_invoice_in(&mut *tx, &id).await?;
+        // `invoice_payments` is written before the invoice's own totals and status, so
+        // it is what shows a payment that is being recorded right now.
+        let flags = sqlx::query_as::<_, (bool, bool, bool, bool)>(
+            "SELECT expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                    expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now','+30 seconds'),
+                    EXISTS(SELECT 1 FROM crosschain_attempts WHERE invoice_id = invoices.id),
+                    EXISTS(SELECT 1 FROM invoice_payments WHERE invoice_id = invoices.id)
+             FROM invoices WHERE id = ?",
+        )
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        anyhow::Ok(inv.zip(flags))
+    };
+    let (inv, (unexpired, time_to_pay, crosschain_started, payment_recorded)) = match read.await {
+        Ok(Some(found)) => found,
         Ok(None) => {
             return HttpResponse::NotFound().json(serde_json::json!({"error": "Invoice not found"}))
         }
         Err(e) => {
-            tracing::error!(error = %e, "Failed to get invoice for payment request");
+            tracing::error!(error = %e, "Failed to read invoice for payment request");
             return HttpResponse::InternalServerError()
                 .json(serde_json::json!({"error": "Internal error"}));
         }
     };
-    // `invoice_payments` is written before the invoice's own totals and status, so
-    // it is what shows a payment that is being recorded right now.
-    let flags = sqlx::query_as::<_, (bool, bool, bool, bool)>(
-        "SELECT expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now'),
-                expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now','+30 seconds'),
-                EXISTS(SELECT 1 FROM crosschain_attempts WHERE invoice_id = invoices.id),
-                EXISTS(SELECT 1 FROM invoice_payments WHERE invoice_id = invoices.id)
-         FROM invoices WHERE id = ?",
-    )
-    .bind(&inv.id)
-    .fetch_one(pool.get_ref())
-    .await;
-    let (unexpired, time_to_pay, crosschain_started, payment_recorded) = match flags {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::error!(error = %e, "Failed to read payment request state");
-            return HttpResponse::InternalServerError()
-                .json(serde_json::json!({"error": "Internal error"}));
-        }
-    };
-
     let outputs = pr::outputs(
         &inv.zcash_uri,
         &inv.id,
