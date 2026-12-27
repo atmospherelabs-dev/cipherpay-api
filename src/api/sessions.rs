@@ -3,7 +3,7 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 
 use crate::config::Config;
-use crate::scanner::{decrypt, mempool};
+use crate::scanner::decrypt;
 
 const SESSION_MEMO_PREFIX: &str = "zipher:session:";
 
@@ -113,33 +113,19 @@ pub async fn open(
         None => expected_receiver_hex,
     };
 
-    if !crate::scanner::blocks::check_tx_confirmed(
-        &http_client,
-        &config.cipherscan_api_url,
-        &txid,
-    )
-    .await
-    .unwrap_or(false)
-    {
-        return HttpResponse::Conflict()
-            .json(serde_json::json!({"error":"Deposit must have a blockchain confirmation"}));
-    }
-    let tx =
-        match mempool::fetch_raw_tx(&http_client, &config.cipherscan_api_url, &txid).await {
-            Ok(tx) => tx,
-            Err(mempool::FetchTxError::InvalidTx(e)) => {
-                tracing::warn!(txid = %txid, error = %e, "session: explorer returned unusable transaction data");
-                return HttpResponse::BadGateway().json(serde_json::json!({
-                    "error": super::x402::UNUSABLE_TRANSACTION_DATA
-                }));
-            }
-            Err(e) => {
-                tracing::warn!(txid = %txid, error = %e, "session: failed to fetch tx");
-                return HttpResponse::BadRequest().json(serde_json::json!({
-                    "error": "Transaction not found"
-                }));
-            }
-        };
+    let tx = match super::x402::fetch_confirmed_tx(&http_client, &config.cipherscan_api_url, &txid).await {
+        Ok(Some(tx)) => tx,
+        Ok(None) => {
+            return HttpResponse::Conflict()
+                .json(serde_json::json!({"error":"Deposit must have a blockchain confirmation"}));
+        }
+        Err(e) => {
+            tracing::warn!(txid = %txid, error = %e, "session: explorer did not return usable transaction data");
+            return HttpResponse::BadGateway().json(serde_json::json!({
+                "error": super::x402::UNUSABLE_TRANSACTION_DATA
+            }));
+        }
+    };
 
     let outputs = decrypt::decrypt_all_outputs_ivk(&tx, &merchant.ufvk);
 

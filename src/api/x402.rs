@@ -6,13 +6,36 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::merchants;
-use crate::scanner::{decrypt, mempool};
+use crate::scanner::{blocks, decrypt, mempool};
 
 const SLIPPAGE_TOLERANCE: f64 = 0.995;
 
 /// Sent with a 502, never as "invalid payment", which would invite a second payment.
 pub(crate) const UNUSABLE_TRANSACTION_DATA: &str =
-    "The payment could not be checked because the explorer returned unusable transaction data. Retry later; do not send another payment.";
+    "The payment could not be checked because the explorer did not return usable transaction data. Retry later; do not send another payment.";
+
+/// The transaction once it is confirmed, or `None` while it is unknown or unconfirmed.
+/// An error means the explorer could not answer, which says nothing about the payment.
+pub(crate) async fn fetch_confirmed_tx(
+    http: &reqwest::Client,
+    api_url: &str,
+    txid: &str,
+) -> anyhow::Result<Option<decrypt::CheckedTransaction>> {
+    match blocks::check_tx_confirmed(http, api_url, txid).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(e) if is_not_found(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    // The explorer just called it confirmed, so even "not found" is its own fault here.
+    Ok(Some(mempool::fetch_raw_tx(http, api_url, txid).await?))
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(|e| e.status() == Some(reqwest::StatusCode::NOT_FOUND))
+}
 
 #[derive(Debug, Deserialize)]
 pub struct VerifyRequest {
@@ -141,47 +164,24 @@ pub async fn verify(
 
     let previously_verified = false;
 
-    if !crate::scanner::blocks::check_tx_confirmed(
-        &http_client,
-        &config.cipherscan_api_url,
-        &txid,
-    )
-    .await
-    .unwrap_or(false)
-    {
-        return HttpResponse::Ok().json(VerifyResponse {
-            valid: false,
-            received_zec: 0.0,
-            received_zatoshis: 0,
-            previously_verified: false,
-            reason: Some("Payment is not confirmed".to_string()),
-        });
-    }
-
-    let tx =
-        match mempool::fetch_raw_tx(&http_client, &config.cipherscan_api_url, &txid).await {
-            Ok(tx) => tx,
-            Err(mempool::FetchTxError::InvalidTx(e)) => {
-                tracing::warn!(txid = %txid, error = %e, "x402: explorer returned unusable transaction data");
-                return HttpResponse::BadGateway().json(serde_json::json!({
-                    "error": UNUSABLE_TRANSACTION_DATA
-                }));
-            }
-            Err(e) => {
-                tracing::warn!(txid = %txid, error = %e, "x402: failed to fetch raw tx");
-                let resp = build_rejected(
-                    &pool,
-                    &merchant.id,
-                    &txid,
-                    0,
-                    previously_verified,
-                    "Transaction not found",
-                    protocol,
-                )
-                .await;
-                return HttpResponse::Ok().json(resp);
-            }
-        };
+    let tx = match fetch_confirmed_tx(&http_client, &config.cipherscan_api_url, &txid).await {
+        Ok(Some(tx)) => tx,
+        Ok(None) => {
+            return HttpResponse::Ok().json(VerifyResponse {
+                valid: false,
+                received_zec: 0.0,
+                received_zatoshis: 0,
+                previously_verified: false,
+                reason: Some("Payment is not confirmed".to_string()),
+            });
+        }
+        Err(e) => {
+            tracing::warn!(txid = %txid, error = %e, "x402: explorer did not return usable transaction data");
+            return HttpResponse::BadGateway().json(serde_json::json!({
+                "error": UNUSABLE_TRANSACTION_DATA
+            }));
+        }
+    };
 
     let outputs = decrypt::decrypt_all_outputs_ivk(&tx, &merchant.ufvk);
 
@@ -762,16 +762,11 @@ async fn verify_core_v2(
     let protocol = "x402";
     let min_acceptable = expected_zatoshis;
 
-    if !crate::scanner::blocks::check_tx_confirmed(http_client, &config.cipherscan_api_url, txid)
-        .await
-        .unwrap_or(false)
-    {
-        return Ok((false, Some("payment_not_confirmed".to_string()), 0));
-    }
-    let tx = match mempool::fetch_raw_tx(http_client, &config.cipherscan_api_url, txid).await {
-        Ok(tx) => tx,
-        Err(mempool::FetchTxError::InvalidTx(e)) => {
-            tracing::warn!(txid = %txid, error = %e, "x402 v2: explorer returned unusable transaction data");
+    let tx = match fetch_confirmed_tx(http_client, &config.cipherscan_api_url, txid).await {
+        Ok(Some(tx)) => tx,
+        Ok(None) => return Ok((false, Some("payment_not_confirmed".to_string()), 0)),
+        Err(e) => {
+            tracing::warn!(txid = %txid, error = %e, "x402 v2: explorer did not return usable transaction data");
             return Err(HttpResponse::BadGateway()
                 .insert_header(("Content-Type", "application/problem+json"))
                 .json(problem_details(
@@ -780,20 +775,6 @@ async fn verify_core_v2(
                     "Transaction Data Unusable",
                     UNUSABLE_TRANSACTION_DATA,
                 )));
-        }
-        Err(e) => {
-            tracing::warn!(txid = %txid, error = %e, "x402 v2: failed to fetch raw tx");
-            log_verification(
-                pool,
-                &merchant.id,
-                txid,
-                0,
-                "rejected",
-                Some("Transaction not found"),
-                protocol,
-            )
-            .await;
-            return Ok((false, Some("invalid_transaction_state".to_string()), 0));
         }
     };
 
@@ -1312,17 +1293,28 @@ mod repair_tests {
 
     /// Explorer that calls every transaction confirmed and serves the same bytes for all of them.
     async fn explorer(raw_hex: String) -> String {
+        explorer_answering((200, confirmations(3)), (200, serde_json::json!({"data": {"hex": raw_hex}, "meta": {}}))).await
+    }
+
+    fn confirmations(count: u64) -> serde_json::Value {
+        serde_json::json!({"data": {"confirmations": count}, "meta": {}})
+    }
+
+    /// Explorer that gives the same status and body for every transaction, and for its raw bytes.
+    async fn explorer_answering(transaction: (u16, serde_json::Value), raw: (u16, serde_json::Value)) -> String {
+        fn answer((status, body): &(u16, serde_json::Value)) -> HttpResponse {
+            HttpResponse::build(actix_web::http::StatusCode::from_u16(*status).unwrap()).json(body)
+        }
         let server = actix_web::HttpServer::new(move || {
-            let raw = serde_json::json!({"data": {"hex": raw_hex.clone()}, "meta": {}});
-            let status = serde_json::json!({"data": {"confirmations": 3}, "meta": {}});
+            let (transaction, raw) = (transaction.clone(), raw.clone());
             actix_web::App::new()
                 .route("/v1/transactions/{txid}/raw", web::get().to(move || {
-                    let raw = raw.clone();
-                    async move { HttpResponse::Ok().json(raw) }
+                    let response = answer(&raw);
+                    async move { response }
                 }))
                 .route("/v1/transactions/{txid}", web::get().to(move || {
-                    let status = status.clone();
-                    async move { HttpResponse::Ok().json(status) }
+                    let response = answer(&transaction);
+                    async move { response }
                 }))
         })
         .workers(1)
@@ -1400,14 +1392,85 @@ mod repair_tests {
         for path in ENDPOINTS {
             let (pool, pay_to) = paid_merchant().await;
             let (status, body) = call(&pool, &api, path, &"ab".repeat(32), &pay_to).await;
-            assert_eq!(status, 502, "{path}: {body}");
-            assert!(body.to_string().contains("do not send another payment"), "{path}: {body}");
-            for table in ["payment_consumptions", "agent_sessions", "x402_verifications"] {
-                let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-                assert_eq!(rows, 0, "{path}: {table}");
+            assert_retryable(path, status, &body);
+            assert_nothing_stored(&pool, path).await;
+        }
+    }
+
+    fn assert_retryable(case: &str, status: u16, body: &serde_json::Value) {
+        assert_eq!(status, 502, "{case}: {body}");
+        assert!(body.to_string().contains("do not send another payment"), "{case}: {body}");
+    }
+
+    async fn assert_nothing_stored(pool: &SqlitePool, case: &str) {
+        for table in ["payment_consumptions", "agent_sessions", "x402_verifications"] {
+            let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(rows, 0, "{case}: {table}");
+        }
+    }
+
+    /// The client has paid; the explorer just cannot say so right now.
+    #[actix_web::test]
+    async fn explorer_failures_are_retryable_and_not_a_rejected_payment() {
+        let (raw_hex, ..) = crate::scanner::decrypt::tests::payment_to_test_merchant();
+        let txid = crate::scanner::decrypt::tests::payment_txid();
+        let good_raw = (200, serde_json::json!({"data": {"hex": raw_hex}, "meta": {}}));
+        let error = |status: u16| (status, serde_json::json!({"title": "Error", "status": status}));
+        let no_data = (200, serde_json::json!({"data": {}, "meta": {}}));
+
+        // Nothing listens on a port that was just released.
+        let unreachable = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let mut cases = vec![("unreachable".to_string(), unreachable)];
+        for status in [429, 500, 503] {
+            cases.push((format!("status {status}"), explorer_answering(error(status), good_raw.clone()).await));
+        }
+        for status in [404, 429, 500, 503] {
+            let api = explorer_answering((200, confirmations(3)), error(status)).await;
+            cases.push((format!("raw {status}"), api));
+        }
+        cases.push(("raw without hex".into(), explorer_answering((200, confirmations(3)), no_data).await));
+
+        for path in ENDPOINTS {
+            for (name, api) in &cases {
+                let case = format!("{path}, {name}");
+                let (pool, pay_to) = paid_merchant().await;
+                let (status, body) = call(&pool, api, path, txid, &pay_to).await;
+                assert_retryable(&case, status, &body);
+                assert_nothing_stored(&pool, &case).await;
+            }
+            // The same payment is accepted once the explorer answers again.
+            let (pool, pay_to) = paid_merchant().await;
+            call(&pool, &cases[0].1, path, txid, &pay_to).await;
+            let api = explorer_answering((200, confirmations(3)), good_raw.clone()).await;
+            let (status, body) = call(&pool, &api, path, txid, &pay_to).await;
+            let accepted = body["valid"] == true || body["isValid"] == true || body["success"] == true;
+            assert!(accepted || status == 201, "{path}: {status} {body}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn unknown_and_unconfirmed_payments_are_not_explorer_failures() {
+        let not_found = (404, serde_json::json!({"title": "Resource Not Found", "status": 404}));
+        let txid = crate::scanner::decrypt::tests::payment_txid();
+        for (name, transaction) in [("unknown", not_found.clone()), ("unconfirmed", (200, confirmations(0)))] {
+            let api = explorer_answering(transaction, not_found.clone()).await;
+            for path in ENDPOINTS {
+                let (pool, pay_to) = paid_merchant().await;
+                let (status, body) = call(&pool, &api, path, txid, &pay_to).await;
+                let expected = match path {
+                    "/verify" => status == 200 && body["valid"] == false && body["reason"] == "Payment is not confirmed",
+                    "/v2/verify" => status == 200 && body["isValid"] == false && body["invalidReason"] == "payment_not_confirmed",
+                    "/v2/settle" => status == 200 && body["success"] == false && body["errorReason"] == "payment_not_confirmed",
+                    _ => status == 409,
+                };
+                assert!(expected, "{path}, {name}: {status} {body}");
+                assert_nothing_stored(&pool, path).await;
             }
         }
     }
