@@ -16,41 +16,31 @@ type InvoiceTotals = HashMap<String, (invoices::Invoice, i64)>;
 pub(super) type CampaignTotals = HashMap<String, (crate::payment_links::CampaignAddress, i64)>;
 
 pub(super) fn collect_mempool_invoice_totals(
-    txid: &str,
-    raw_hex: &str,
+    tx: &super::decrypt::CheckedTransaction,
     cached_keys: &[(String, super::decrypt::CachedKeys)],
     invoice_index: &matching::InvoiceIndex<'_>,
     source: MempoolSource,
-) -> anyhow::Result<InvoiceTotals> {
-    super::decrypt::validate_raw_transaction(raw_hex)?;
+) -> InvoiceTotals {
+    let txid = tx.txid();
     let mut invoice_totals = HashMap::new();
 
     for (merchant_id, keys) in cached_keys {
-        match super::decrypt::try_decrypt_with_keys(raw_hex, keys) {
-            Ok(outputs) => {
-                for output in &outputs {
-                    let recipient_hex = hex::encode(output.recipient_raw);
-                    match source {
-                        MempoolSource::Polling => tracing::debug!(txid, "Decrypted mempool output"),
-                        MempoolSource::WebSocket => {
-                            tracing::debug!(txid = %txid, "[WS] Decrypted mempool output");
-                        }
-                    }
-                    if let Some(invoice) =
-                        invoice_index.find(merchant_id, &recipient_hex, &output.memo)
-                    {
-                        let entry = invoice_totals
-                            .entry(invoice.id.clone())
-                            .or_insert((invoice.clone(), 0));
-                        entry.1 += output.amount_zatoshis as i64;
-                    }
-                }
+        for output in super::decrypt::decrypt_with_keys(tx, keys) {
+            let recipient_hex = hex::encode(output.recipient_raw);
+            match source {
+                MempoolSource::Polling => tracing::debug!(txid, "Decrypted mempool output"),
+                MempoolSource::WebSocket => tracing::debug!(txid, "[WS] Decrypted mempool output"),
             }
-            Err(_) => {}
+            if let Some(invoice) = invoice_index.find(merchant_id, &recipient_hex, &output.memo) {
+                let entry = invoice_totals
+                    .entry(invoice.id.clone())
+                    .or_insert((invoice.clone(), 0));
+                entry.1 += output.amount_zatoshis as i64;
+            }
         }
     }
 
-    Ok(invoice_totals)
+    invoice_totals
 }
 
 /// Tiny payments are ignored so they cannot keep an invoice alive, unless they complete

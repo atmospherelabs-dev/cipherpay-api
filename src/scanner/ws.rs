@@ -118,7 +118,7 @@ fn parse_mempool_tx(text: &str) -> Option<MempoolPush> {
     }
 
     let data = msg.get("data")?;
-    let txid = data.get("txid")?.as_str()?.to_string();
+    let txid = data.get("txid")?.as_str()?.to_ascii_lowercase();
     let raw_hex = data.get("raw_hex")?.as_str()?;
 
     if raw_hex.is_empty() {

@@ -403,33 +403,41 @@ async fn scan_mempool(
     tracing::debug!(count = new_txids.len(), "New mempool transactions");
 
     let raw_txs = mempool::fetch_raw_txs_batch(http, &config.cipherscan_api_url, &new_txids).await;
-    tracing::debug!(
-        fetched = raw_txs.len(),
-        total = new_txids.len(),
-        "Batch fetched raw txs"
-    );
+    let mut all_read = true;
 
     let invoice_index = matching::InvoiceIndex::build(&pending);
 
     // How long these transactions have been waiting is unknown.
     let sent_at = read_at - MEMPOOL_CACHE_AGE - PAYMENT_GRACE;
 
-    for (txid, raw_hex) in &raw_txs {
-        let invoice_totals = match invoice_detection::collect_mempool_invoice_totals(
-            txid,
-            raw_hex,
-            cached_keys,
-            &invoice_index,
-            invoice_detection::MempoolSource::Polling,
-        ) {
-            Ok(totals) => totals,
-            Err(e) => {
+    for (listed_txid, fetched) in raw_txs {
+        let tx = match fetched {
+            Ok(tx) => tx,
+            Err(mempool::FetchTxError::Transport(e)) => {
+                tracing::debug!(txid = %listed_txid, error = %e, "Mempool transaction not fetched");
+                all_read = false;
+                continue;
+            }
+            // Wrong bytes say nothing about the listed transaction: ask again next time.
+            Err(mempool::FetchTxError::InvalidTx(e @ decrypt::TxError::TxidMismatch { .. })) => {
+                metrics::global().record_scan_error(&e.to_string());
+                all_read = false;
+                continue;
+            }
+            Err(mempool::FetchTxError::InvalidTx(e)) => {
                 metrics::global().record_scan_error(&format!("Unreadable mempool transaction: {e}"));
-                tracing::warn!(txid, error = %e, "Skipping unreadable mempool transaction");
-                unreadable.insert(txid.clone());
+                tracing::warn!(txid = %listed_txid, error = %e, "Skipping unreadable mempool transaction");
+                unreadable.insert(listed_txid);
                 continue;
             }
         };
+        let txid = tx.txid();
+        let invoice_totals = invoice_detection::collect_mempool_invoice_totals(
+            &tx,
+            cached_keys,
+            &invoice_index,
+            invoice_detection::MempoolSource::Polling,
+        );
         let detected = invoice_detection::apply_mempool_invoice_totals(
             pool,
             webhook_http,
@@ -440,12 +448,12 @@ async fn scan_mempool(
         )
         .await?;
         for invoice_id in &detected {
-            try_detect_fee(pool, config, raw_hex, invoice_id, None).await;
+            try_detect_fee(pool, config, &tx, invoice_id, None).await;
         }
-        seen.write().await.insert(txid.clone(), Instant::now());
+        seen.write().await.insert(listed_txid, Instant::now());
     }
 
-    let complete = all_listed && unreadable.is_empty() && raw_txs.len() == new_txids.len();
+    let complete = all_listed && unreadable.is_empty() && all_read;
     Ok(complete.then_some(read_at))
 }
 
@@ -459,6 +467,10 @@ async fn process_ws_mempool_tx(
     push: &ws::MempoolPush,
     key_cache: &mut Option<KeyCache>,
 ) -> anyhow::Result<()> {
+    // First, so that a refused push is never marked as seen: polling then fetches the
+    // transaction itself.
+    let tx = decrypt::CheckedTransaction::parse(&push.txid, &push.raw_hex)?;
+
     let pending = invoices::get_pending_invoices(pool).await?;
     if pending.is_empty() {
         return Ok(());
@@ -474,23 +486,22 @@ async fn process_ws_mempool_tx(
     let invoice_index = matching::InvoiceIndex::build(&pending);
 
     let invoice_totals = invoice_detection::collect_mempool_invoice_totals(
-        &push.txid,
-        &push.raw_hex,
+        &tx,
         cached_keys,
         &invoice_index,
         invoice_detection::MempoolSource::WebSocket,
-    )?;
+    );
     let detected = invoice_detection::apply_mempool_invoice_totals(
         pool,
         webhook_http,
         config,
-        &push.txid,
+        tx.txid(),
         Some(push.received_at - MEMPOOL_ARRIVAL_GRACE),
         &invoice_totals,
     )
     .await?;
     for invoice_id in &detected {
-        try_detect_fee(pool, config, &push.raw_hex, invoice_id, None).await;
+        try_detect_fee(pool, config, &tx, invoice_id, None).await;
     }
 
     Ok(())
@@ -625,8 +636,8 @@ async fn probe_parser(http: &reqwest::Client, api_url: &str, height: u64) -> any
     let block = blocks::fetch_block(http, api_url, height).await?;
     let (first, rest) = block.txids.split_at(block.txids.len().min(1));
     for txid in first.iter().chain(rest.iter().rev().take(PARSER_PROBE_TXS - 1)) {
-        let raw_hex = mempool::fetch_raw_tx(http, api_url, txid).await?;
-        decrypt::validate_raw_transaction(&raw_hex)
+        mempool::fetch_raw_tx(http, api_url, txid)
+            .await
             .map_err(|e| anyhow::anyhow!("Cannot read block {height}: {e}"))?;
     }
     Ok(())
@@ -657,8 +668,8 @@ async fn scan_blocks(
             sqlx::query("INSERT INTO direct_fee_checks VALUES (?,?,?) ON CONFLICT(invoice_id,txid) DO UPDATE SET next_check=excluded.next_check")
                 .bind(&id).bind(&txid).bind(crate::timefmt::now().unix_timestamp()+300).execute(pool).await?;
             if matches!(blocks::check_tx_confirmed(http,&config.cipherscan_api_url,&txid).await,Ok(true)) {
-                if let Ok(raw)=mempool::fetch_raw_tx(http,&config.cipherscan_api_url,&txid).await {
-                    try_detect_fee(pool,config,&raw,&id,Some(&txid)).await;
+                if let Ok(tx)=mempool::fetch_raw_tx(http,&config.cipherscan_api_url,&txid).await {
+                    try_detect_fee(pool,config,&tx,&id,Some(&txid)).await;
                     sqlx::query("UPDATE direct_fee_checks SET next_check=? WHERE invoice_id=? AND txid=?")
                         .bind(crate::timefmt::now().unix_timestamp()+21600).bind(&id).bind(&txid).execute(pool).await?;
                 }
@@ -673,13 +684,12 @@ async fn scan_blocks(
         let merchant = crate::merchants::get_merchant_by_id(pool,&invoice.merchant_id,&config.encryption_key).await?;
         if let Some(merchant) = merchant {
             let ufvk = crate::crypto::decrypt_or_plaintext(&merchant.ufvk,&config.encryption_key)?;
-            if let Ok(raw) = mempool::fetch_raw_tx(http,&config.cipherscan_api_url,&txid).await {
-                if let Ok(outputs) = decrypt::try_decrypt_all_outputs_ivk(&raw,&ufvk) {
-                    let amount: i64 = outputs.iter().filter(|o|Some(hex::encode(o.recipient_raw))==invoice.orchard_receiver_hex).map(|o|o.amount_zatoshis as i64).sum();
-                    if amount>0 {
-                        let mut totals=HashMap::new(); totals.insert(id,(invoice,amount));
-                        invoice_detection::apply_mempool_invoice_totals(pool,webhook_http,config,&txid,None,&totals).await?;
-                    }
+            if let Ok(tx) = mempool::fetch_raw_tx(http,&config.cipherscan_api_url,&txid).await {
+                let outputs = decrypt::decrypt_all_outputs_ivk(&tx,&ufvk);
+                let amount: i64 = outputs.iter().filter(|o|Some(hex::encode(o.recipient_raw))==invoice.orchard_receiver_hex).map(|o|o.amount_zatoshis as i64).sum();
+                if amount>0 {
+                    let mut totals=HashMap::new(); totals.insert(id,(invoice,amount));
+                    invoice_detection::apply_mempool_invoice_totals(pool,webhook_http,config,tx.txid(),None,&totals).await?;
                 }
             }
         }
@@ -747,11 +757,10 @@ async fn scan_blocks(
     let pending = invoices::get_pending_invoices(pool).await?;
 
     let persisted_start = {
-        let last = last_height.read().await;
-        match *last {
-            Some(h) => h + 1,
-            None => current_height,
-        }
+        // A first scan starts at the tip. Keep that start, so that if it fails the retry
+        // reads the same block and not only the ones after it.
+        let mut last = last_height.write().await;
+        *last.get_or_insert(current_height.saturating_sub(1)) + 1
     };
 
     let active_campaigns = crate::payment_links::get_active_campaign_addresses(pool)
@@ -852,36 +861,34 @@ async fn scan_blocks(
             .into_iter()
             .flat_map(|b| b.txids.into_iter().map(move |txid| (txid, b.time)))
             .collect();
-        for (txid, block_time) in &block_txs {
+        for (listed_txid, block_time) in &block_txs {
             // Block processing is independent of the mempool cache. On failure,
             // leave the checkpoint unchanged so the entire batch can be retried.
-            let raw_hex = mempool::fetch_raw_tx(http, &config.cipherscan_api_url, txid).await?;
-            decrypt::validate_raw_transaction(&raw_hex)?;
+            let tx = mempool::fetch_raw_tx(http, &config.cipherscan_api_url, listed_txid).await?;
+            let txid = tx.txid();
 
             let mut invoice_totals: HashMap<String, (invoices::Invoice, i64)> = HashMap::new();
             let mut campaign_totals: HashMap<String, (crate::payment_links::CampaignAddress, i64)> =
                 HashMap::new();
 
             for (merchant_id, keys) in cached_keys.iter() {
-                if let Ok(outputs) = decrypt::try_decrypt_with_keys(&raw_hex, keys) {
-                    for output in &outputs {
-                        let recipient_hex = hex::encode(output.recipient_raw);
-                        if let Some(invoice) =
-                            block_invoice_index.find(merchant_id, &recipient_hex, &output.memo)
-                        {
-                            let entry = invoice_totals
-                                .entry(invoice.id.clone())
-                                .or_insert((invoice.clone(), 0));
-                            entry.1 += output.amount_zatoshis as i64;
-                        } else if let Some(campaign) = campaign_addresses
-                            .iter()
-                            .find(|c| c.campaign_address_hex == recipient_hex)
-                        {
-                            let entry = campaign_totals
-                                .entry(campaign.link_id.clone())
-                                .or_insert((campaign.clone(), 0));
-                            entry.1 += output.amount_zatoshis as i64;
-                        }
+                for output in decrypt::decrypt_with_keys(&tx, keys) {
+                    let recipient_hex = hex::encode(output.recipient_raw);
+                    if let Some(invoice) =
+                        block_invoice_index.find(merchant_id, &recipient_hex, &output.memo)
+                    {
+                        let entry = invoice_totals
+                            .entry(invoice.id.clone())
+                            .or_insert((invoice.clone(), 0));
+                        entry.1 += output.amount_zatoshis as i64;
+                    } else if let Some(campaign) = campaign_addresses
+                        .iter()
+                        .find(|c| c.campaign_address_hex == recipient_hex)
+                    {
+                        let entry = campaign_totals
+                            .entry(campaign.link_id.clone())
+                            .or_insert((campaign.clone(), 0));
+                        entry.1 += output.amount_zatoshis as i64;
                     }
                 }
             }
@@ -915,7 +922,7 @@ async fn scan_blocks(
                         metrics::global().record_payment_detected();
                         // Confirmation is performed on the next scan after checking
                         // every contributing transaction, including mempool top-ups.
-                        try_detect_fee(pool, config, &raw_hex, invoice_id, None).await;
+                        try_detect_fee(pool, config, &tx, invoice_id, None).await;
                     }
                 } else if new_received < min && invoice.status == "pending" {
                     invoices::mark_underpaid(pool, invoice_id, new_received, txid).await?;
@@ -936,7 +943,7 @@ async fn scan_blocks(
             invoice_detection::apply_campaign_totals(pool, txid, &campaign_totals, price_service)
                 .await?;
 
-            seen.write().await.insert(txid.clone(), Instant::now());
+            seen.write().await.insert(listed_txid.clone(), Instant::now());
         }
 
         progress.parsed_at = Some(Instant::now());
@@ -1511,7 +1518,7 @@ async fn mark_luma_failed(pool: &SqlitePool, invoice_id: &str) {
 
 /// After a merchant payment is detected, try to decrypt the same tx against
 /// the CipherPay fee UFVK to check if the fee output was included (ZIP 321).
-async fn try_detect_fee(pool: &SqlitePool, config: &Config, raw_hex: &str, invoice_id: &str, confirmed_txid: Option<&str>) {
+async fn try_detect_fee(pool: &SqlitePool, config: &Config, tx: &decrypt::CheckedTransaction, invoice_id: &str, confirmed_txid: Option<&str>) {
     let Some(txid)=confirmed_txid else { return; };
     let fee_ufvk = match &config.fee_ufvk {
         Some(u) => u,
@@ -1520,17 +1527,11 @@ async fn try_detect_fee(pool: &SqlitePool, config: &Config, raw_hex: &str, invoi
 
     let fee_memo_prefix = format!("FEE-{}", invoice_id);
 
-    match decrypt::try_decrypt_all_outputs(raw_hex, fee_ufvk) {
-        Ok(outputs) => {
-            let units: i64=outputs.iter().filter(|o|o.memo==fee_memo_prefix).map(|o|o.amount_zatoshis as i64).sum();
-            if units>0 {
-                if let Err(e)=billing::record_direct_receipt(pool,invoice_id,txid,units).await {
-                    tracing::error!(error=%e,invoice_id,"Could not record confirmed fee receipt");
-                }
-            }
-        }
-        Err(e) => {
-            tracing::debug!(error = %e, "Fee UFVK decryption failed (non-critical)");
+    let outputs = decrypt::decrypt_all_outputs(tx, fee_ufvk);
+    let units: i64=outputs.iter().filter(|o|o.memo==fee_memo_prefix).map(|o|o.amount_zatoshis as i64).sum();
+    if units>0 {
+        if let Err(e)=billing::record_direct_receipt(pool,invoice_id,txid,units).await {
+            tracing::error!(error=%e,invoice_id,"Could not record confirmed fee receipt");
         }
     }
 }

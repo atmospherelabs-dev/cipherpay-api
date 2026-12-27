@@ -111,15 +111,62 @@ pub fn derive_uivk_from_ufvk(ufvk_str: &str) -> Result<String> {
     Ok(uivk.encode(&network))
 }
 
-/// Trial-decrypt all Orchard and Ironwood outputs using pre-computed keys (fast path).
-pub fn validate_raw_transaction(raw_hex: &str) -> Result<()> {
-    let bytes = hex::decode(raw_hex)?;
-    anyhow::ensure!(bytes.len() >= 4, "Truncated raw transaction");
-    parse_transaction(&bytes)?;
-    Ok(())
+/// Why raw transaction bytes were refused.
+#[derive(Debug, thiserror::Error)]
+pub enum TxError {
+    #[error("Invalid txid: expected 64 hex characters")]
+    InvalidTxid,
+    #[error("Raw transaction is not hex: {0}")]
+    Decode(#[from] hex::FromHexError),
+    #[error("{0}")]
+    Parse(String),
+    #[error("Raw transaction has {0} trailing bytes")]
+    TrailingBytes(usize),
+    #[error("Txid mismatch: asked for {expected}, the bytes are {actual}")]
+    TxidMismatch { expected: String, actual: String },
 }
 
-/// Parse a raw transaction.
+/// A parsed transaction whose bytes hash to the txid it was requested or announced under.
+///
+/// Decryption only accepts this type, so bytes from the explorer cannot be read without the
+/// check. It does not show that the transaction is valid or mined: proofs and signatures are
+/// not verified, and the explorer is trusted for confirmations.
+#[derive(Debug)]
+pub struct CheckedTransaction {
+    tx: Transaction,
+    txid: String,
+}
+
+impl CheckedTransaction {
+    pub fn parse(expected_txid: &str, raw_hex: &str) -> std::result::Result<Self, TxError> {
+        if expected_txid.len() != 64 || !expected_txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(TxError::InvalidTxid);
+        }
+        let bytes = hex::decode(raw_hex)?;
+        let (tx, read) = parse_transaction(&bytes)?;
+        if read != bytes.len() {
+            return Err(TxError::TrailingBytes(bytes.len() - read));
+        }
+        let txid = tx.txid().to_string();
+        if !txid.eq_ignore_ascii_case(expected_txid) {
+            super::metrics::global().record_txid_mismatch();
+            tracing::error!(
+                expected = expected_txid,
+                actual = %txid,
+                "The explorer returned the bytes of a different transaction"
+            );
+            return Err(TxError::TxidMismatch { expected: expected_txid.to_string(), actual: txid });
+        }
+        Ok(Self { tx, txid })
+    }
+
+    /// The txid computed from the bytes, in lower case.
+    pub fn txid(&self) -> &str {
+        &self.txid
+    }
+}
+
+/// Parse a raw transaction and return it with the number of bytes read.
 ///
 /// Transactions from v5 through v7 carry their own consensus branch ID.
 /// The library validates it, including NU8 (0x42e13092). The branch
@@ -127,19 +174,16 @@ pub fn validate_raw_transaction(raw_hex: &str) -> Result<()> {
 /// accepts. A parse failure is returned as an error, never as "no outputs", so a
 /// future network upgrade the parser does not know is visible instead of silently
 /// hiding payments.
-fn parse_transaction(bytes: &[u8]) -> Result<Transaction> {
-    Transaction::read(&mut Cursor::new(bytes), BranchId::Nu6_3)
-        .map_err(|e| anyhow::anyhow!("Transaction parse failed: {e}"))
+fn parse_transaction(bytes: &[u8]) -> std::result::Result<(Transaction, usize), TxError> {
+    let mut cursor = Cursor::new(bytes);
+    let tx = Transaction::read(&mut cursor, BranchId::Nu6_3)
+        .map_err(|e| TxError::Parse(format!("Transaction parse failed: {e}")))?;
+    Ok((tx, cursor.position() as usize))
 }
 
-pub fn try_decrypt_with_keys(raw_hex: &str, keys: &CachedKeys) -> Result<Vec<DecryptedOutput>> {
-    let tx_bytes = hex::decode(raw_hex)?;
-    if tx_bytes.len() < 4 {
-        return Ok(vec![]);
-    }
-
-    let tx = parse_transaction(&tx_bytes)?;
-
+/// Trial-decrypt all Orchard and Ironwood outputs using pre-computed keys (fast path).
+pub fn decrypt_with_keys(checked: &CheckedTransaction, keys: &CachedKeys) -> Vec<DecryptedOutput> {
+    let tx = &checked.tx;
     let mut outputs = Vec::new();
 
     // Decrypt Orchard bundle (v5 and later)
@@ -164,7 +208,7 @@ pub fn try_decrypt_with_keys(raw_hex: &str, keys: &CachedKeys) -> Result<Vec<Dec
         }
     }
 
-    Ok(outputs)
+    outputs
 }
 
 /// Parse a UFVK string and extract the Orchard FullViewingKey.
@@ -220,79 +264,30 @@ fn decrypted_output_from_note(note: &orchard::Note, memo: &[u8; 512]) -> Decrypt
     }
 }
 
-/// Trial-decrypt all Orchard outputs using a viewing key (UIVK or UFVK).
-/// Returns the first successfully decrypted output.
-pub fn try_decrypt_outputs(raw_hex: &str, key_str: &str) -> Result<Option<DecryptedOutput>> {
-    let results = try_decrypt_all_outputs_ivk(raw_hex, key_str)?;
-    Ok(results.into_iter().next())
-}
-
 /// Trial-decrypt ALL Orchard and Ironwood outputs using a viewing key (UIVK or UFVK).
 /// External scope only -- sufficient for incoming payment detection.
-pub fn try_decrypt_all_outputs_ivk(raw_hex: &str, key_str: &str) -> Result<Vec<DecryptedOutput>> {
-    let tx_bytes = hex::decode(raw_hex)?;
-    if tx_bytes.len() < 4 {
-        return Ok(vec![]);
-    }
-
-    let ivk = match parse_orchard_ivk(key_str) {
-        Ok(ivk) => ivk,
+pub fn decrypt_all_outputs_ivk(checked: &CheckedTransaction, key_str: &str) -> Vec<DecryptedOutput> {
+    match prepare_keys(key_str) {
+        Ok(keys) => decrypt_with_keys(checked, &keys),
         Err(e) => {
             tracing::debug!(error = %e, "Viewing key parsing failed");
-            return Ok(vec![]);
-        }
-    };
-
-    let prepared_ivk = PreparedIncomingViewingKey::new(&ivk);
-
-    let tx = parse_transaction(&tx_bytes)?;
-
-    let mut outputs = Vec::new();
-
-    // Decrypt Orchard bundle
-    if let Some(bundle) = tx.orchard_bundle() {
-        for action in bundle.actions().iter() {
-            let domain = OrchardDomain::for_action(action);
-            if let Some((note, _recipient, memo)) =
-                try_note_decryption(&domain, &prepared_ivk, action)
-            {
-                outputs.push(decrypted_output_from_note(&note, &memo));
-            }
+            vec![]
         }
     }
-
-    // Decrypt Ironwood bundle
-    if let Some(bundle) = tx.ironwood_bundle() {
-        for action in bundle.actions().iter() {
-            let domain = IronwoodDomain::for_action(action);
-            if let Some((note, _recipient, memo)) =
-                try_note_decryption(&domain, &prepared_ivk, action)
-            {
-                outputs.push(decrypted_output_from_note(&note, &memo));
-            }
-        }
-    }
-
-    Ok(outputs)
 }
 
 /// Trial-decrypt ALL Orchard and Ironwood outputs using a UFVK (both scopes).
 /// Used for fee detection where CipherPay's own FEE_UFVK needs full scope scanning.
-pub fn try_decrypt_all_outputs(raw_hex: &str, ufvk_str: &str) -> Result<Vec<DecryptedOutput>> {
-    let tx_bytes = hex::decode(raw_hex)?;
-    if tx_bytes.len() < 4 {
-        return Ok(vec![]);
-    }
-
+pub fn decrypt_all_outputs(checked: &CheckedTransaction, ufvk_str: &str) -> Vec<DecryptedOutput> {
     let fvk = match parse_orchard_fvk(ufvk_str) {
         Ok(fvk) => fvk,
         Err(e) => {
             tracing::debug!(error = %e, "UFVK parsing failed");
-            return Ok(vec![]);
+            return vec![];
         }
     };
 
-    let tx = parse_transaction(&tx_bytes)?;
+    let tx = &checked.tx;
 
     let mut outputs = Vec::new();
 
@@ -328,16 +323,7 @@ pub fn try_decrypt_all_outputs(raw_hex: &str, ufvk_str: &str) -> Result<Vec<Decr
         }
     }
 
-    Ok(outputs)
-}
-
-/// Returns just the memo string (convenience wrapper).
-#[allow(dead_code)]
-pub fn try_decrypt_memo(raw_hex: &str, ufvk: &str) -> Result<Option<String>> {
-    match try_decrypt_outputs(raw_hex, ufvk)? {
-        Some(output) => Ok(Some(output.memo)),
-        None => Ok(None),
-    }
+    outputs
 }
 
 /// Extracts memo text from raw memo bytes (512 bytes in Zcash).
@@ -362,7 +348,7 @@ fn memo_bytes_to_text(memo_bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -405,12 +391,6 @@ pub(super) mod tests {
         assert_eq!(fixture, ufvk.as_str(), "regenerate tests/fixtures/testnet-registration-ufvk.txt");
         assert!(derive_uivk_from_ufvk(fixture).unwrap().starts_with("uivktest"));
         assert!(crate::validation::validate_viewing_key_network("ufvk", fixture, true).is_ok());
-    }
-
-    #[test]
-    fn test_try_decrypt_stub_returns_none() {
-        let result = try_decrypt_memo("deadbeef", "uviewtest1dummy").unwrap();
-        assert_eq!(result, None);
     }
 
     // Real testnet transactions around NU7 activation (testnet height 4,465,026).
@@ -467,23 +447,24 @@ pub(super) mod tests {
             let header_branch = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
             assert_eq!(header_branch, *branch, "{name}: fixture header branch");
 
-            validate_raw_transaction(raw_hex.trim())
-                .unwrap_or_else(|e| panic!("{name}: validate failed: {e}"));
-            let tx = parse_transaction(&bytes).unwrap();
-            assert_eq!(u32::from(tx.consensus_branch_id()), *branch, "{name}");
-            assert_eq!(tx.txid().to_string(), *txid, "{name}: txid");
+            for requested in [txid.to_string(), txid.to_uppercase()] {
+                let checked = CheckedTransaction::parse(&requested, raw_hex.trim())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(u32::from(checked.tx.consensus_branch_id()), *branch, "{name}");
+                assert_eq!(checked.txid(), *txid, "{name}: txid");
+            }
         }
     }
 
     #[test]
     fn nu7_orchard_and_ironwood_bundles_are_read() {
         let (_, raw_hex, _, _) = NU7_FIXTURES[4];
-        let tx = parse_transaction(&hex::decode(raw_hex.trim()).unwrap()).unwrap();
+        let tx = parse_transaction(&hex::decode(raw_hex.trim()).unwrap()).unwrap().0;
         assert_eq!(tx.orchard_bundle().map(|b| b.actions().len()), Some(7));
         assert_eq!(tx.ironwood_bundle().map(|b| b.actions().len()), Some(2));
 
         let (_, coinbase_hex, _, _) = NU7_FIXTURES[2];
-        let coinbase = parse_transaction(&hex::decode(coinbase_hex.trim()).unwrap()).unwrap();
+        let coinbase = parse_transaction(&hex::decode(coinbase_hex.trim()).unwrap()).unwrap().0;
         assert_eq!(
             coinbase.ironwood_bundle().map(|b| b.actions().len()),
             Some(1)
@@ -496,22 +477,11 @@ pub(super) mod tests {
         // through each entry point the scanner, x402 and session deposits use.
         let ufvk = test_ufvk();
         let keys = prepare_keys(&ufvk).unwrap();
-        for (name, raw_hex, _, _) in NU7_FIXTURES {
-            let raw_hex = raw_hex.trim();
-            assert!(
-                try_decrypt_with_keys(raw_hex, &keys).unwrap().is_empty(),
-                "{name}"
-            );
-            assert!(
-                try_decrypt_all_outputs_ivk(raw_hex, &ufvk)
-                    .unwrap()
-                    .is_empty(),
-                "{name}"
-            );
-            assert!(
-                try_decrypt_all_outputs(raw_hex, &ufvk).unwrap().is_empty(),
-                "{name}"
-            );
+        for (name, raw_hex, _, txid) in NU7_FIXTURES {
+            let tx = CheckedTransaction::parse(txid, raw_hex.trim()).unwrap();
+            assert!(decrypt_with_keys(&tx, &keys).is_empty(), "{name}");
+            assert!(decrypt_all_outputs_ivk(&tx, &ufvk).is_empty(), "{name}");
+            assert!(decrypt_all_outputs(&tx, &ufvk).is_empty(), "{name}");
         }
     }
 
@@ -536,7 +506,7 @@ pub(super) mod tests {
         }
         // Rewrap real encrypted actions in a synthetic v7 envelope. This exercises
         // decoding and trial decryption only, not consensus or proof verification.
-        let prior = parse_transaction(&hex::decode(NU7_FIXTURES[4].1.trim()).unwrap()).unwrap();
+        let prior = parse_transaction(&hex::decode(NU7_FIXTURES[4].1.trim()).unwrap()).unwrap().0;
         let data = TransactionData::from_parts_v7(
             BranchId::Nu8,
             0,
@@ -552,7 +522,7 @@ pub(super) mod tests {
         let mut bytes = vec![];
         tx.write(&mut bytes).unwrap();
         assert_eq!(&bytes[8..12], &0x42e1_3092u32.to_le_bytes());
-        let parsed = parse_transaction(&bytes).unwrap();
+        let parsed = parse_transaction(&bytes).unwrap().0;
         assert_eq!(parsed.version(), TxVersion::V7);
         assert_eq!(parsed.consensus_branch_id(), BranchId::Nu8);
         assert_eq!(parsed.txid(), tx.txid());
@@ -560,13 +530,14 @@ pub(super) mod tests {
         assert_eq!(parsed.ironwood_bundle().unwrap().actions().len(), 2);
 
         let raw = hex::encode(&bytes);
-        validate_raw_transaction(&raw).unwrap();
+        let txid = tx.txid().to_string();
+        let checked = CheckedTransaction::parse(&txid, &raw).unwrap();
         let ufvk = test_ufvk();
         let keys = prepare_keys(&ufvk).unwrap();
-        assert!(try_decrypt_with_keys(&raw, &keys).unwrap().is_empty());
-        assert!(try_decrypt_all_outputs_ivk(&raw, &ufvk).unwrap().is_empty());
-        assert!(try_decrypt_all_outputs(&raw, &ufvk).unwrap().is_empty());
-        assert!(validate_raw_transaction(&raw[..raw.len() - 2]).is_err());
+        assert!(decrypt_with_keys(&checked, &keys).is_empty());
+        assert!(decrypt_all_outputs_ivk(&checked, &ufvk).is_empty());
+        assert!(decrypt_all_outputs(&checked, &ufvk).is_empty());
+        assert!(CheckedTransaction::parse(&txid, &raw[..raw.len() - 2]).is_err());
     }
 
     /// A v7 transaction paying 1,234,567 (Orchard) plus 765,433 (Ironwood) zatoshis to one
@@ -585,7 +556,7 @@ pub(super) mod tests {
 
         // Only the scanner reads this fixture. Replacing the first output of each
         // bundle invalidates the original proofs and signatures by design.
-        let prior = parse_transaction(&hex::decode(NU7_FIXTURES[4].1.trim()).unwrap()).unwrap();
+        let prior = parse_transaction(&hex::decode(NU7_FIXTURES[4].1.trim()).unwrap()).unwrap().0;
         let ufvk = test_ufvk();
         let uivk = derive_uivk_from_ufvk(&ufvk).unwrap();
         let recipient = parse_orchard_ivk(&uivk).unwrap().address_at(7u32);
@@ -648,15 +619,52 @@ pub(super) mod tests {
         (hex::encode(bytes), ufvk, recipient.to_raw_address_bytes())
     }
 
+    /// The txid of `payment_to_test_merchant`, which is the same on every call.
+    pub fn payment_txid() -> &'static str {
+        static TXID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TXID.get_or_init(|| {
+            let bytes = hex::decode(payment_to_test_merchant().0).unwrap();
+            parse_transaction(&bytes).unwrap().0.txid().to_string()
+        })
+    }
+
+    #[test]
+    fn bytes_of_another_transaction_are_refused() {
+        let requested = NU7_FIXTURES[0].3;
+        let payment = payment_to_test_merchant().0;
+        let before = crate::scanner::metrics::global().snapshot().txid_mismatches;
+        match CheckedTransaction::parse(requested, &payment) {
+            Err(TxError::TxidMismatch { expected, actual }) => {
+                assert_eq!((expected.as_str(), actual.as_str()), (requested, payment_txid()));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(crate::scanner::metrics::global().snapshot().txid_mismatches > before);
+    }
+
+    #[test]
+    fn malformed_txids_and_bytes_are_refused() {
+        let raw = payment_to_test_merchant().0;
+        let txid = payment_txid();
+        let parse = CheckedTransaction::parse;
+        assert!(matches!(parse("abc", &raw), Err(TxError::InvalidTxid)));
+        assert!(matches!(parse(&"g".repeat(64), &raw), Err(TxError::InvalidTxid)));
+        assert!(matches!(parse(txid, "zz"), Err(TxError::Decode(_))));
+        assert!(matches!(parse(txid, ""), Err(TxError::Parse(_))));
+        assert!(matches!(parse(txid, "dead"), Err(TxError::Parse(_))));
+        assert!(matches!(parse(txid, &format!("{raw}00")), Err(TxError::TrailingBytes(1))));
+    }
+
     #[test]
     fn nu8_decrypts_both_pools_for_the_expected_invoice_receiver() {
         let (raw, ufvk, recipient) = payment_to_test_merchant();
         let uivk = derive_uivk_from_ufvk(&ufvk).unwrap();
         let keys = prepare_keys(&uivk).unwrap();
+        let tx = CheckedTransaction::parse(payment_txid(), &raw).unwrap();
         for outputs in [
-            try_decrypt_with_keys(&raw, &keys).unwrap(),
-            try_decrypt_all_outputs_ivk(&raw, &uivk).unwrap(),
-            try_decrypt_all_outputs(&raw, &ufvk).unwrap(),
+            decrypt_with_keys(&tx, &keys),
+            decrypt_all_outputs_ivk(&tx, &uivk),
+            decrypt_all_outputs(&tx, &ufvk),
         ] {
             assert_eq!(outputs.len(), 2);
             assert_eq!(outputs[0].amount_zatoshis, 1_234_567);
@@ -670,16 +678,10 @@ pub(super) mod tests {
 
     #[test]
     fn unknown_branch_id_is_an_error_not_an_empty_result() {
-        let (_, raw_hex, _, _) = NU7_FIXTURES[3];
+        let (_, raw_hex, _, txid) = NU7_FIXTURES[3];
         let mut bytes = hex::decode(raw_hex.trim()).unwrap();
         bytes[8..12].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
         let mangled = hex::encode(bytes);
-
-        assert!(validate_raw_transaction(&mangled).is_err());
-        let ufvk = test_ufvk();
-        let keys = prepare_keys(&ufvk).unwrap();
-        assert!(try_decrypt_with_keys(&mangled, &keys).is_err());
-        assert!(try_decrypt_all_outputs_ivk(&mangled, &ufvk).is_err());
-        assert!(try_decrypt_all_outputs(&mangled, &ufvk).is_err());
+        assert!(matches!(CheckedTransaction::parse(txid, &mangled), Err(TxError::Parse(_))));
     }
 }
