@@ -37,6 +37,8 @@ SKILL.md                                @Kenbak
 /src/api/x402.rs                        @Kenbak
 /src/api/sessions.rs                    @Kenbak
 /src/api/rates.rs                       @Kenbak
+/src/registers.rs                       @Kenbak
+/src/api/registers.rs                   @Kenbak
 
 # Keys, authentication and secrets.
 /src/crypto.rs                          @Kenbak

@@ -221,6 +221,27 @@ The widget:
 | refunded_at | TIMESTAMPTZ | When merchant marked as refunded |
 | expires_at | TIMESTAMPTZ | Invoice expiration time |
 | created_at | TIMESTAMPTZ | Invoice creation timestamp |
+| cancelled_at | TIMESTAMPTZ | Set when cancelled; the status is then `expired` for good |
+| external_reference | TEXT | The merchant's own order or sale number |
+| register_id | TEXT | Register that created the invoice, if any |
+| required_confirmations | INT | Confirmations to wait for, if not the server setting |
+| idempotency_key, idempotency_hash | TEXT | Request key, unique per merchant, and a hash of the request |
+
+### late_payments
+| Column | Type | Description |
+|--------|------|-------------|
+| invoice_id, txid | TEXT | Primary key |
+| zatoshis | INT | Amount received after the invoice closed |
+| created_at | TIMESTAMPTZ | When it was recorded |
+
+### registers
+| Column | Type | Description |
+|--------|------|-------------|
+| id | TEXT | Primary key |
+| merchant_id | UUID | FK to merchants |
+| token_hash | TEXT | SHA-256 hash of the register token |
+| label, currency, confirmations | | Settings of the register |
+| revoked_at | TIMESTAMPTZ | Set when revoked |
 
 ### webhook_deliveries
 | Column | Type | Description |
@@ -296,6 +317,7 @@ CipherPay fires HTTP POST requests to the merchant's `webhook_url` on status cha
 **Events:**
 - `detected` -- payment seen in mempool
 - `confirmed` -- payment included in a block
+- `late_payment` -- payment mined after the invoice closed; never counted as paid
 
 **Retry policy:** Up to 5 attempts with exponential backoff (1min, 5min, 25min, 2h, 10h).
 

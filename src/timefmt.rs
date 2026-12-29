@@ -26,6 +26,11 @@ pub fn now() -> OffsetDateTime {
     OffsetDateTime::now_utc()
 }
 
+/// Whole seconds until a stored timestamp, 0 once it has passed.
+pub fn seconds_until(rfc3339: &str) -> i64 {
+    parse_rfc3339(rfc3339).map_or(0, |at| (at - now()).whole_seconds().max(0))
+}
+
 fn utc(t: OffsetDateTime) -> OffsetDateTime {
     t.to_offset(UtcOffset::UTC)
 }

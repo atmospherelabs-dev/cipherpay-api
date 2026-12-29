@@ -96,6 +96,10 @@ pub(super) async fn apply_mempool_invoice_totals(
         }
 
         let new_received = invoices::record_payment(pool, invoice_id, txid, *tx_total, price_time).await?;
+        if !invoices::is_credited(pool, invoice_id, txid).await? {
+            // The block scanner reports it once it is mined.
+            continue;
+        }
 
         let min = invoice.minimum_payment_zatoshis();
 

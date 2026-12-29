@@ -114,6 +114,7 @@ Configure your webhook URL in the dashboard. CipherPay sends POST requests signe
 | `confirmed` | Payment confirmed (3 blocks by default, about 75 seconds). Fulfil on this event |
 | `expired` | Invoice timed out or was cancelled. A timeout is applied only after the scanner has checked the mempool and blocks past the deadline |
 | `refunded` | Merchant recorded a refund |
+| `late_payment` | A mined payment reached an invoice after it expired or was cancelled, within a day of its deadline. It is not counted as paid and never reopens the invoice; returning the money is up to the merchant. Fields: `late_zec`, `txid`, `invoice_status` |
 
 Subscription and ticket events are listed in the [webhook docs](https://cipherpay.app/docs).
 
@@ -150,18 +151,27 @@ Signature = HMAC-SHA256(`timestamp.body`, `webhook_secret`)
 | `GET` | `/api/prices/{id}/public` | — | Public price info |
 | `GET` | `/api/products/{id}/prices` | Session | List prices for product |
 | **Invoices** | | | |
-| `POST` | `/api/invoices` | API key | Create invoice |
+| `POST` | `/api/invoices` | API key | Create invoice. Optional `reference` (your order number) and `Idempotency-Key` header: repeating a request with the same key returns the first invoice, or 409 if the request differs. Keys belong to the credential that sent them and do not expire: use a new one for each payment attempt |
 | `POST` | `/api/checkout` | — | Create invoice from product/price |
 | `GET` | `/api/invoices` | API key | List invoices |
 | `GET` | `/api/invoices/{id}` | — | Get invoice |
 | `POST` | `/api/invoices/{id}/finalize` | — | Lock exchange rate |
-| `POST` | `/api/invoices/{id}/cancel` | API key | Cancel invoice |
-| `POST` | `/api/invoices/{id}/refund` | API key | Refund invoice |
+| `POST` | `/api/invoices/{id}/cancel` | Full key / Session | Cancel an unpaid invoice for good. Its status becomes `expired` with `cancelled_at` set. 400 if a payment arrived first or a cross-chain payment was started |
+| `POST` | `/api/invoices/{id}/refund` | Session | Record a refund |
 | `PATCH` | `/api/invoices/{id}/refund-address` | — | Set refund address |
 | `GET` | `/api/invoices/{id}/stream` | — | SSE payment stream |
 | `GET` | `/api/invoices/{id}/status` | — | Poll payment status |
 | `GET` | `/api/invoices/{id}/payment-request` | — | Machine-readable payment request for agents and wallets: `payable`, `not_payable_reason`, outputs in integer zatoshis with decoded memos (invoice output required, platform fee output optional) |
 | `GET` | `/api/invoices/{id}/qr` | — | QR code image |
+| **Registers** | | | Tills in other point-of-sale systems |
+| `POST` | `/api/merchants/me/registers` | Full / Session | Create a register (`{label, currency, confirmations}`, 1 to 10 confirmations) — returns its token once |
+| `GET` | `/api/merchants/me/registers` | Full / Session | List registers |
+| `DELETE` | `/api/merchants/me/registers/{id}` | Full / Session | Revoke a register |
+| `GET` | `/api/register` | Register token | Label, currency and confirmations of this register |
+| `POST` | `/api/register/invoices` | Register token | Create an invoice (`{amount, reference}`). `Idempotency-Key` header required. Once expired it cannot be reopened |
+| `GET` | `/api/register/invoices?reference=…` | Register token | Its own invoices for one sale, newest first (up to 50) |
+| `GET` | `/api/register/invoices/{id}` | Register token | Status of one of its own invoices |
+| `POST` | `/api/register/invoices/{id}/cancel` | Register token | Cancel one of its own invoices. 409 with the invoice if a payment arrived first |
 | **Subscriptions** | | | |
 | `POST` | `/api/subscriptions` | API key | Create subscription |
 | `GET` | `/api/subscriptions` | API key | List subscriptions |

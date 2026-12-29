@@ -14,6 +14,7 @@ pub mod pos;
 pub mod prices;
 pub mod products;
 pub mod rates;
+pub mod registers;
 pub mod sessions;
 pub mod status;
 pub mod subscriptions;
@@ -162,6 +163,9 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
                     .route("/me/keys", web::post().to(keys::create))
                     .route("/me/keys", web::get().to(keys::list))
                     .route("/me/keys/{id}", web::delete().to(keys::delete))
+                    .route("/me/registers", web::post().to(registers::create))
+                    .route("/me/registers", web::get().to(registers::list))
+                    .route("/me/registers/{id}", web::delete().to(registers::revoke))
                     .route("/me/pos-pin", web::put().to(pos::set_pin))
                     .route("/me/pos-pin", web::get().to(pos::has_pin)),
             )
@@ -269,6 +273,12 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             )
             // Buyer checkout (public)
             .route("/checkout", web::post().to(checkout))
+            // Tills in other point-of-sale systems (register token auth)
+            .route("/register", web::get().to(registers::info))
+            .route("/register/invoices", web::post().to(registers::create_invoice))
+            .route("/register/invoices", web::get().to(registers::list_invoices))
+            .route("/register/invoices/{id}", web::get().to(registers::get_invoice))
+            .route("/register/invoices/{id}/cancel", web::post().to(registers::cancel_invoice))
             // Invoice endpoints (API key auth)
             .route("/invoices", web::post().to(invoices::create))
             .route("/invoices", web::get().to(invoice_routes::list_invoices))
@@ -635,6 +645,7 @@ async fn checkout(
         amount: checkout_amount,
         currency: Some(checkout_currency),
         refund_address: body.refund_address.clone(),
+        ..Default::default()
     };
 
     let fee_config =
@@ -648,6 +659,7 @@ async fn checkout(
         &rates,
         config.invoice_expiry_minutes,
         fee_config.as_ref(),
+        &Default::default(),
     )
     .await
     {

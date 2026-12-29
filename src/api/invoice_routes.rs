@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::time::interval;
 
 use super::auth;
+use crate::invoices::CancelOutcome;
 
 /// List invoices: requires API key or session auth. Scoped to the authenticated merchant.
 pub async fn list_invoices(
@@ -222,7 +223,20 @@ pub async fn qr_code(
         _ => return actix_web::HttpResponse::NotFound().finish(),
     };
 
-    let uri = if invoice.zcash_uri.is_empty() {
+    let left = invoice.price_zatoshis - invoice.received_zatoshis;
+    let uri = if invoice.status == "underpaid" && left > 0 {
+        // The rest of the price, not all of it again.
+        match crate::invoices::payment_uri(
+            &invoice.payment_address,
+            left,
+            &invoice.memo_code,
+            &invoice.id,
+            None,
+        ) {
+            Ok(uri) => uri,
+            Err(_) => return actix_web::HttpResponse::InternalServerError().finish(),
+        }
+    } else if invoice.zcash_uri.is_empty() {
         let memo_b64 =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(invoice.memo_code.as_bytes());
         format!(
@@ -257,37 +271,45 @@ fn generate_qr_png(data: &str) -> anyhow::Result<Vec<u8>> {
     Ok(buf.into_inner())
 }
 
-/// Cancel a pending invoice (only pending invoices can be cancelled)
+/// Cancel an unpaid invoice for good. Open to any dashboard or POS session and to full API keys.
 pub async fn cancel_invoice(
     req: actix_web::HttpRequest,
     pool: web::Data<SqlitePool>,
     path: web::Path<String>,
 ) -> actix_web::HttpResponse {
-    let merchant = match auth::require_full_session(&req, pool.get_ref()).await {
-        Ok(merchant) => merchant,
-        Err(response) => return response,
+    let merchant = match auth::resolve_with_kind(&req, pool.get_ref()).await {
+        Some((_, crate::merchants::KeyKind::Restricted)) => {
+            return auth::restricted_key_forbidden_response()
+        }
+        Some((merchant, _)) => merchant,
+        None => return auth::not_authenticated_response(),
     };
 
     let invoice_id = path.into_inner();
 
     match crate::invoices::get_invoice(pool.get_ref(), &invoice_id).await {
-        Ok(Some(inv)) if inv.merchant_id == merchant.id && inv.status == "pending" => {
+        Ok(Some(inv)) if inv.merchant_id == merchant.id => {
             if inv.product_name.as_deref() == Some("Fee Settlement") {
                 return actix_web::HttpResponse::Forbidden().json(serde_json::json!({
                     "error": "Settlement invoices cannot be cancelled"
                 }));
             }
-            if let Err(e) = crate::invoices::mark_expired(pool.get_ref(), &invoice_id).await {
-                tracing::error!(error = %e, invoice_id = %invoice_id, "Failed to cancel invoice");
-                return actix_web::HttpResponse::InternalServerError().json(serde_json::json!({
-                    "error": "Failed to cancel invoice"
-                }));
+            match crate::invoices::cancel(pool.get_ref(), &invoice_id).await {
+                Ok(CancelOutcome::Cancelled) => actix_web::HttpResponse::Ok()
+                    .json(serde_json::json!({ "status": "cancelled" })),
+                Ok(CancelOutcome::NotOpen) => {
+                    actix_web::HttpResponse::BadRequest().json(serde_json::json!({
+                        "error": "Only unpaid pending invoices with no cross-chain payment started can be cancelled"
+                    }))
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, invoice_id = %invoice_id, "Failed to cancel invoice");
+                    actix_web::HttpResponse::InternalServerError().json(serde_json::json!({
+                        "error": "Failed to cancel invoice"
+                    }))
+                }
             }
-            actix_web::HttpResponse::Ok().json(serde_json::json!({ "status": "cancelled" }))
         }
-        Ok(Some(_)) => actix_web::HttpResponse::BadRequest().json(serde_json::json!({
-            "error": "Only pending invoices can be cancelled"
-        })),
         _ => actix_web::HttpResponse::NotFound().json(serde_json::json!({
             "error": "Invoice not found"
         })),
@@ -400,7 +422,7 @@ pub async fn export_csv(
         "SELECT id, memo_code, product_name, currency, amount,
          price_zec, zec_rate_at_creation, price_zatoshis, received_zatoshis,
          confirmed_rate, confirmed_fiat_amount,
-         status, detected_txid, created_at, confirmed_at, refunded_at
+         status, detected_txid, created_at, confirmed_at, refunded_at, external_reference
          FROM invoices WHERE {}
          ORDER BY created_at ASC",
         auth::INVOICE_FILTER_SQL
@@ -420,7 +442,7 @@ pub async fn export_csv(
             let mut csv = String::from(
                 "id,memo_code,product_name,currency,amount_fiat,price_zec,\
                  zec_rate_at_creation,confirmed_rate,confirmed_fiat_amount,\
-                 received_zec,status,txid,created_at,confirmed_at\n",
+                 received_zec,status,txid,created_at,confirmed_at,reference\n",
             );
             for r in &rows {
                 let rz = r.get::<i64, _>("received_zatoshis");
@@ -451,6 +473,8 @@ pub async fn export_csv(
                         .unwrap_or_default(),
                     r.get::<String, _>("created_at"),
                     r.get::<Option<String>, _>("confirmed_at")
+                        .unwrap_or_default(),
+                    r.get::<Option<String>, _>("external_reference")
                         .unwrap_or_default(),
                 ];
                 csv.push_str(

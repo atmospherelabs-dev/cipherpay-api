@@ -40,7 +40,8 @@ automatically:
   `src/sessions/`, `src/crosschain.rs`, `src/crosschain/`, `src/referrals.rs`,
   `src/referrals/`, `src/addresses.rs`, `src/validation.rs`,
   `src/api/invoices.rs`, `src/api/invoice_routes.rs`, `src/api/x402.rs`,
-  `src/api/sessions.rs`, `src/api/rates.rs`.
+  `src/api/sessions.rs`, `src/api/rates.rs`, `src/registers.rs`,
+  `src/api/registers.rs`.
 - Keys, authentication and secrets: `src/crypto.rs`, `src/api_keys/`,
   `src/api/auth.rs`, `src/api/keys.rs`, `src/api/passkey.rs`,
   `src/api/admin.rs`, `src/api/client_ip.rs`, `src/config.rs`,
