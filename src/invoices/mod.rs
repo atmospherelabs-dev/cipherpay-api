@@ -24,7 +24,7 @@ fn generate_memo_code() -> String {
 
 /// ZIP-321 request for the price and, when large enough, CipherPay's fee as a second output.
 /// Amounts come from the zatoshis the scanner compares with, never from a float.
-fn payment_uri(
+pub(crate) fn payment_uri(
     address: &str,
     price_zatoshis: i64,
     memo_code: &str,
