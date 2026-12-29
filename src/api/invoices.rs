@@ -257,6 +257,7 @@ pub async fn get(pool: web::Data<SqlitePool>, path: web::Path<String>) -> HttpRe
                 "received_zec": received_zec,
                 "price_zatoshis": inv.price_zatoshis,
                 "received_zatoshis": inv.received_zatoshis,
+                "late_zatoshis": inv.late_zatoshis,
                 "overpaid": overpaid,
                 "is_crosschain": is_crosschain,
                 "is_event": is_event,
