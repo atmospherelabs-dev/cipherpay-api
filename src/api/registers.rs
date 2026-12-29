@@ -167,6 +167,9 @@ pub struct RegisterInvoiceRequest {
 }
 
 fn invoice_json(inv: &Invoice) -> serde_json::Value {
+    // A till's own clock may be wrong, so it is told how long is left, not only until when.
+    let seconds_left = crate::timefmt::parse_rfc3339(&inv.expires_at)
+        .map_or(0, |at| (at - crate::timefmt::now()).whole_seconds().max(0));
     serde_json::json!({
         "invoice_id": inv.id,
         "status": inv.status,
@@ -182,6 +185,7 @@ fn invoice_json(inv: &Invoice) -> serde_json::Value {
         "zcash_uri": inv.zcash_uri,
         "txid": inv.detected_txid,
         "expires_at": inv.expires_at,
+        "seconds_left": seconds_left,
     })
 }
 
