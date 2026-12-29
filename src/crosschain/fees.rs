@@ -454,7 +454,7 @@ async fn reconcile_status(
     sqlx::query(
         "UPDATE invoices SET status=CASE WHEN status='expired' THEN 'pending' ELSE status END,
         expires_at=MAX(expires_at,strftime('%Y-%m-%dT%H:%M:%SZ','now','+24 hours'))
-        WHERE id=? AND status IN ('pending','underpaid','expired')",
+        WHERE id=? AND status IN ('pending','underpaid','expired') AND cancelled_at IS NULL",
     )
     .bind(id)
     .execute(&mut *recovery)

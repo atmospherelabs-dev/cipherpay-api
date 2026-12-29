@@ -3,9 +3,34 @@ use sqlx::SqlitePool;
 
 use crate::config::Config;
 use crate::invoices::pricing::PriceService;
-use crate::invoices::{self, CreateInvoiceRequest};
+use crate::invoices::{self, CreateInvoiceRequest, InvoiceOptions};
 use crate::validation;
 
+/// The `Idempotency-Key` header, if sent.
+pub(super) fn idempotency_key(req: &HttpRequest) -> Result<Option<String>, HttpResponse> {
+    let Some(value) = req.headers().get("Idempotency-Key") else { return Ok(None) };
+    match value.to_str().map(str::trim) {
+        Ok(key) if (1..=200).contains(&key.len()) => Ok(Some(key.to_string())),
+        _ => Err(HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "Idempotency-Key must be 1 to 200 ASCII characters"
+        }))),
+    }
+}
+
+fn caller(req: &HttpRequest) -> String {
+    let credential = req
+        .headers()
+        .get("Authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.strip_prefix("Bearer ").unwrap_or(v).trim().to_string())
+        .or_else(|| crate::api::auth::extract_session_id(req))
+        .or_else(|| crate::api::auth::extract_pos_session_id(req))
+        .unwrap_or_default();
+    crate::merchants::hash_key(&credential)
+}
+
+/// POST /api/invoices. With an `Idempotency-Key` header, repeating the request returns the
+/// first invoice instead of creating another.
 pub async fn create(
     req: HttpRequest,
     pool: web::Data<SqlitePool>,
@@ -13,10 +38,6 @@ pub async fn create(
     price_service: web::Data<PriceService>,
     body: web::Json<CreateInvoiceRequest>,
 ) -> HttpResponse {
-    if let Err(e) = validate_invoice_request(&body) {
-        return HttpResponse::BadRequest().json(e.to_json());
-    }
-
     let merchant = match resolve_merchant(&req, &pool, &config).await {
         Some(m) => m,
         None => {
@@ -25,55 +46,99 @@ pub async fn create(
             }));
         }
     };
+    let options = match idempotency_key(&req) {
+        // Kept apart by credential: the answer holds the checkout token, which a restricted
+        // key or a till session may not read for an invoice it did not create.
+        Ok(key) => InvoiceOptions {
+            idempotency_key: key.map(|key| format!("{}:{key}", caller(&req))),
+            ..Default::default()
+        },
+        Err(r) => return r,
+    };
+    match create_for(&pool, &config, &price_service, &merchant, &body, &options).await {
+        Ok((resp, replayed)) => {
+            let url=format!("{}/pay/{}#checkout={}",config.frontend_url.as_deref().unwrap_or("https://cipherpay.app"),resp.invoice_id,resp.checkout_token);
+            let mut value=serde_json::to_value(resp).unwrap(); value["checkout_url"]=serde_json::json!(url);
+            let mut http = if replayed { HttpResponse::Ok() } else { HttpResponse::Created() };
+            if replayed {
+                http.insert_header(("Idempotency-Replayed", "true"));
+            }
+            http.insert_header(("Cache-Control","no-store")).json(value)
+        }
+        Err(r) => r,
+    }
+}
+
+/// Create an invoice for a merchant that is already authenticated. The flag says whether it
+/// is an earlier invoice returned again.
+pub(super) async fn create_for(
+    pool: &SqlitePool,
+    config: &Config,
+    price_service: &PriceService,
+    merchant: &crate::merchants::Merchant,
+    body: &CreateInvoiceRequest,
+    options: &InvoiceOptions,
+) -> Result<(crate::invoices::CreateInvoiceResponse, bool), HttpResponse> {
+    if let Err(e) = validate_invoice_request(body) {
+        return Err(HttpResponse::BadRequest().json(e.to_json()));
+    }
+    let failed = |e: anyhow::Error| {
+        if e.is::<invoices::IdempotencyConflict>() {
+            return HttpResponse::Conflict()
+                .json(serde_json::json!({ "error": e.to_string(), "code": "idempotency_conflict" }));
+        }
+        if e.is::<invoices::AmountTooSmall>() {
+            return HttpResponse::BadRequest().json(serde_json::json!({ "error": e.to_string() }));
+        }
+        tracing::error!(error = %e, "Failed to create invoice");
+        HttpResponse::InternalServerError()
+            .json(serde_json::json!({ "error": "Failed to create invoice" }))
+    };
+    let earlier = || invoices::find_idempotent(pool, &merchant.id, body, options);
+
+    // Before billing and rates, so that a repeat succeeds whatever changed since.
+    if let Some(found) = earlier().await.map_err(failed)? {
+        return Ok((found, true));
+    }
 
     if config.fee_enabled() {
         if let Ok(status) =
-            crate::billing::get_merchant_billing_status(pool.get_ref(), &merchant.id).await
+            crate::billing::get_merchant_billing_status(pool, &merchant.id).await
         {
             if status == "past_due" || status == "suspended" {
-                return HttpResponse::PaymentRequired().json(serde_json::json!({
+                return Err(HttpResponse::PaymentRequired().json(serde_json::json!({
                     "error": "Merchant account has outstanding fees",
                     "billing_status": status,
-                }));
+                })));
             }
         }
     }
 
-    let rates = match price_service.get_rates().await {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!(error = %e, "Failed to fetch ZEC rate");
-            return HttpResponse::ServiceUnavailable().json(serde_json::json!({
-                "error": "Price feed unavailable"
-            }));
-        }
-    };
-
-    let fee_config =
-        crate::billing::fee_config_for_merchant(pool.get_ref(), &merchant.id, &config).await;
+    let rates = price_service.get_rates().await.map_err(|e| {
+        tracing::error!(error = %e, "Failed to fetch ZEC rate");
+        HttpResponse::ServiceUnavailable()
+            .json(serde_json::json!({ "error": "Price feed unavailable" }))
+    })?;
+    let fee_config = crate::billing::fee_config_for_merchant(pool, &merchant.id, config).await;
 
     match invoices::create_invoice(
-        pool.get_ref(),
+        pool,
         &merchant.id,
         &merchant.ufvk,
-        &body,
+        body,
         &rates,
         config.invoice_expiry_minutes,
         fee_config.as_ref(),
+        options,
     )
     .await
     {
-        Ok(resp) => {
-            let url=format!("{}/pay/{}#checkout={}",config.frontend_url.as_deref().unwrap_or("https://cipherpay.app"),resp.invoice_id,resp.checkout_token);
-            let mut value=serde_json::to_value(resp).unwrap(); value["checkout_url"]=serde_json::json!(url);
-            HttpResponse::Created().insert_header(("Cache-Control","no-store")).json(value)
+        Ok(created) => Ok((created, false)),
+        // The same request may have arrived twice at once: the index let one through.
+        Err(e) => match earlier().await.map_err(failed)? {
+            Some(found) => Ok((found, true)),
+            None => Err(failed(e)),
         },
-        Err(e) => {
-            tracing::error!(error = %e, "Failed to create invoice");
-            HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": "Failed to create invoice"
-            }))
-        }
     }
 }
 
@@ -184,6 +249,7 @@ pub async fn get(pool: web::Data<SqlitePool>, path: web::Path<String>) -> HttpRe
                 "detected_txid": inv.detected_txid,
                 "detected_at": inv.detected_at,
                 "confirmed_at": inv.confirmed_at,
+                "cancelled_at": inv.cancelled_at,
                 "refunded_at": inv.refunded_at,
                 "refund_txid": inv.refund_txid,
                 "expires_at": inv.expires_at,
@@ -425,6 +491,7 @@ pub async fn finalize(
                 HttpResponse::NotFound().json(serde_json::json!({ "error": msg }))
             } else if msg.contains("draft or expired")
                 || msg.contains("already detected")
+                || msg.contains("cannot be reopened")
                 || msg.contains("period has ended")
                 || msg.contains("not eligible for renewal")
             {
@@ -443,6 +510,7 @@ fn validate_invoice_request(req: &CreateInvoiceRequest) -> Result<(), validation
     validation::validate_optional_length("price_id", &req.price_id, 100)?;
     validation::validate_optional_length("product_name", &req.product_name, 200)?;
     validation::validate_optional_length("size", &req.size, 100)?;
+    validation::validate_optional_length("reference", &req.reference, 100)?;
     validation::validate_optional_length("currency", &req.currency, 10)?;
     if let Some(ref addr) = req.refund_address {
         if !addr.is_empty() {

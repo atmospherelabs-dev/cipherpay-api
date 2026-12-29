@@ -24,7 +24,9 @@ pub async fn get_invoice_in(
          i.exact_payment, i.price_zatoshis, i.received_zatoshis,
          i.subscription_id,
          i.payment_link_id, i.is_donation, i.campaign_counted,
-         i.confirmed_rate, i.confirmed_fiat_amount
+         i.confirmed_rate, i.confirmed_fiat_amount,
+         i.cancelled_at, i.external_reference, i.register_id, i.required_confirmations,
+         (SELECT COALESCE(SUM(l.zatoshis), 0) FROM late_payments l WHERE l.invoice_id = i.id) AS late_zatoshis
          FROM invoices i
          LEFT JOIN merchants m ON m.id = i.merchant_id
          WHERE i.id = ?",
@@ -54,7 +56,9 @@ pub async fn get_invoice_by_memo(
          i.exact_payment, i.price_zatoshis, i.received_zatoshis,
          i.subscription_id,
          i.payment_link_id, i.is_donation, i.campaign_counted,
-         i.confirmed_rate, i.confirmed_fiat_amount
+         i.confirmed_rate, i.confirmed_fiat_amount,
+         i.cancelled_at, i.external_reference, i.register_id, i.required_confirmations,
+         (SELECT COALESCE(SUM(l.zatoshis), 0) FROM late_payments l WHERE l.invoice_id = i.id) AS late_zatoshis
          FROM invoices i
          LEFT JOIN merchants m ON m.id = i.merchant_id
          WHERE i.memo_code = ?",
@@ -98,7 +102,7 @@ pub async fn get_pending_invoices(pool: &SqlitePool) -> anyhow::Result<Vec<Invoi
          exact_payment, price_zatoshis, received_zatoshis,
          subscription_id,
          payment_link_id, is_donation, campaign_counted,
-         confirmed_rate, confirmed_fiat_amount
+         confirmed_rate, confirmed_fiat_amount, required_confirmations
          FROM invoices
          WHERE status IN ('pending', 'underpaid')
             OR (status = 'detected'
@@ -108,4 +112,35 @@ pub async fn get_pending_invoices(pool: &SqlitePool) -> anyhow::Result<Vec<Invoi
     .await?;
 
     Ok(rows)
+}
+
+/// Invoices that closed unpaid with a deadline after `since`. A payment to one is still the
+/// customer's money, so the block scanner looks for it and records it with [`super::record_late_payment`].
+/// Cross-chain payments have their own recovery.
+pub async fn get_recently_closed_invoices(
+    pool: &SqlitePool,
+    since: crate::timefmt::OffsetDateTime,
+) -> anyhow::Result<Vec<Invoice>> {
+    Ok(sqlx::query_as::<_, Invoice>(
+        "SELECT id, merchant_id, memo_code, product_id, product_name, size,
+         price_eur, price_usd, currency, price_zec, zec_rate_at_creation,
+         amount, price_id,
+         payment_address, zcash_uri,
+         NULL AS merchant_name,
+         refund_address, status, detected_txid, detected_at,
+         confirmed_at, NULL AS refunded_at, NULL AS refund_txid, expires_at, purge_after, created_at,
+         orchard_receiver_hex, diversifier_index,
+         exact_payment, price_zatoshis, received_zatoshis,
+         subscription_id,
+         payment_link_id, is_donation, campaign_counted,
+         confirmed_rate, confirmed_fiat_amount, cancelled_at
+         FROM invoices
+         WHERE status = 'expired'
+           AND expires_at > ?
+           AND price_zatoshis > 0
+           AND NOT EXISTS (SELECT 1 FROM crosschain_attempts c WHERE c.invoice_id = invoices.id)",
+    )
+    .bind(crate::timefmt::TimestampExt::format_z(since))
+    .fetch_all(pool)
+    .await?)
 }

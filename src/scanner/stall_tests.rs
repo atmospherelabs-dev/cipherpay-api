@@ -208,6 +208,10 @@ impl Shop {
         (i.status, i.received_zatoshis)
     }
 
+    async fn late(&self) -> i64 {
+        invoices::get_invoice(&self.pool, "inv").await.unwrap().unwrap().late_zatoshis
+    }
+
     async fn webhooks(&self) -> Vec<String> {
         sqlx::query_scalar("SELECT event_type FROM webhook_deliveries ORDER BY rowid")
             .fetch_all(&self.pool)
@@ -264,6 +268,8 @@ async fn payment_mined_shortly_after_the_deadline_is_credited_but_a_late_one_is_
         shop.scan_blocks().await.unwrap();
         let (status, received) = shop.status().await;
         assert_eq!((status.as_str(), received), expected, "mined {mined_after} min late");
+        let late = if status == "expired" { PAID } else { 0 };
+        assert_eq!(shop.late().await, late, "mined {mined_after} min late");
     }
 }
 
@@ -565,4 +571,103 @@ async fn a_payment_announced_in_upper_case_is_credited_once() {
         .await
         .unwrap();
     assert_eq!(recorded, [payment()]);
+}
+
+#[tokio::test]
+async fn payment_to_a_cancelled_invoice_is_reported_once_and_never_reopens_it() {
+    let mut shop = Shop::new().await;
+    shop.invoice(now() + Duration::minutes(20)).await;
+    assert_eq!(invoices::cancel(&shop.pool, "inv").await.unwrap(), invoices::CancelOutcome::Cancelled);
+
+    // Unmined, it may still never arrive.
+    shop.chain.write().await.mempool = vec![payment()];
+    shop.scan_mempool().await.unwrap();
+    assert_eq!(shop.late().await, 0);
+
+    shop.mine(HEIGHT, now(), vec![COINBASE, payment()]).await;
+    shop.scan_blocks().await.unwrap();
+    assert_eq!(shop.status().await, ("expired".into(), 0));
+    assert_eq!(shop.late().await, PAID);
+    assert_eq!(shop.webhooks().await, ["expired", "late_payment"]);
+
+    *shop.last_height.write().await = Some(HEIGHT - 1);
+    shop.scan_blocks().await.unwrap();
+    assert_eq!(shop.late().await, PAID);
+    assert_eq!(shop.webhooks().await, ["expired", "late_payment"]);
+}
+
+/// The scanner reads the open invoices first; one may be cancelled before it gets to them.
+#[tokio::test]
+async fn cancelling_while_a_payment_is_being_read_loses_nothing() {
+    let shop = Shop::new().await;
+    shop.invoice(now() + Duration::minutes(20)).await;
+    invoices::cancel(&shop.pool, "inv").await.unwrap();
+    let total = invoices::record_payment(&shop.pool, "inv", "tx", PAID, now()).await.unwrap();
+    assert_eq!(total, 0);
+    assert!(!invoices::is_credited(&shop.pool, "inv", "tx").await.unwrap());
+    // Reported late, it is never credited afterwards, even if the invoice is open again.
+    assert!(invoices::record_late_payment(&shop.pool, "inv", "tx", PAID).await.unwrap());
+    sqlx::query("UPDATE invoices SET status = 'pending'").execute(&shop.pool).await.unwrap();
+    assert_eq!(invoices::record_payment(&shop.pool, "inv", "tx", PAID, now()).await.unwrap(), 0);
+
+    let shop = Shop::new().await;
+    shop.invoice(now() + Duration::minutes(20)).await;
+    invoices::record_payment(&shop.pool, "inv", "tx", PAID, now()).await.unwrap();
+    assert_eq!(invoices::cancel(&shop.pool, "inv").await.unwrap(), invoices::CancelOutcome::NotOpen);
+    assert_eq!(shop.status().await, ("pending".into(), PAID));
+    // The same transaction is never also a late one.
+    assert!(!invoices::record_late_payment(&shop.pool, "inv", "tx", PAID).await.unwrap());
+}
+
+#[tokio::test]
+async fn an_invoice_reopened_after_expiry_is_still_paid_normally() {
+    let mut shop = Shop::new().await;
+    shop.invoice(ago(5)).await;
+    sqlx::query("UPDATE invoices SET status = 'expired' WHERE id = 'inv'").execute(&shop.pool).await.unwrap();
+    let rates = PriceService::fixed(100.0).get_rates().await.unwrap();
+    invoices::finalize_invoice(&shop.pool, "inv", &rates, None).await.unwrap();
+    sqlx::query("UPDATE invoices SET price_zatoshis = ? WHERE id = 'inv'")
+        .bind(PAID).execute(&shop.pool).await.unwrap();
+    shop.mine(HEIGHT, now(), vec![COINBASE, payment()]).await;
+    shop.scan_blocks().await.unwrap();
+    assert_eq!(shop.status().await, ("detected".into(), PAID));
+    assert_eq!(shop.late().await, 0);
+}
+
+#[tokio::test]
+async fn an_invoice_waits_for_its_own_number_of_confirmations() {
+    // The explorer reports three.
+    for (required, expected) in [(4, "detected"), (3, "confirmed")] {
+        let mut shop = Shop::new().await;
+        shop.invoice(now() + Duration::minutes(20)).await;
+        sqlx::query("UPDATE invoices SET required_confirmations = ? WHERE id = 'inv'")
+            .bind(required).execute(&shop.pool).await.unwrap();
+        shop.mine(HEIGHT, now(), vec![COINBASE, payment()]).await;
+        shop.scan_blocks().await.unwrap();
+        shop.scan_blocks().await.unwrap();
+        assert_eq!(shop.status().await.0, expected);
+    }
+}
+
+#[tokio::test]
+async fn an_invoice_that_can_still_be_paid_from_another_chain_is_not_cancelled() {
+    let shop = Shop::new().await;
+    shop.invoice(now() + Duration::minutes(20)).await;
+    sqlx::query("INSERT INTO crosschain_attempts (invoice_id, state) VALUES ('inv', 'PENDING_DEPOSIT')")
+        .execute(&shop.pool).await.unwrap();
+    assert_eq!(invoices::cancel(&shop.pool, "inv").await.unwrap(), invoices::CancelOutcome::NotOpen);
+    assert_eq!(shop.status().await, pending());
+}
+
+/// The scanner was down for two days; the payment was mined just after the cancel.
+#[tokio::test]
+async fn a_late_payment_is_reported_after_a_long_outage() {
+    let mut shop = Shop::new().await;
+    shop.invoice(ago(60 * 48)).await;
+    sqlx::query("UPDATE invoices SET status = 'expired', cancelled_at = expires_at, created_at = expires_at")
+        .execute(&shop.pool).await.unwrap();
+    shop.mine(HEIGHT, ago(60 * 47), vec![COINBASE, payment()]).await;
+    shop.chain.write().await.tip = HEIGHT + 2500;
+    shop.scan_blocks().await.unwrap();
+    assert_eq!(shop.late().await, PAID);
 }

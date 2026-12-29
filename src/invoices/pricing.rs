@@ -20,6 +20,14 @@ pub struct ZecRates {
 }
 
 impl ZecRates {
+    /// Whether invoices can be priced in this currency.
+    pub fn supports(currency: &str) -> bool {
+        const CURRENCIES: [&str; 11] = [
+            "EUR", "USD", "BRL", "GBP", "CAD", "JPY", "MXN", "ARS", "NGN", "CHF", "INR",
+        ];
+        CURRENCIES.contains(&currency)
+    }
+
     pub fn rate_for_currency(&self, currency: &str) -> Option<f64> {
         match currency {
             "EUR" => Some(self.zec_eur),
@@ -58,6 +66,19 @@ impl PriceService {
             cached: Arc::new(RwLock::new(None)),
             http,
         }
+    }
+
+    /// A feed that is never fetched, with the same price in every currency.
+    #[cfg(test)]
+    pub fn fixed(price: f64) -> Self {
+        let mut service = Self::new("http://127.0.0.1:9", u64::MAX);
+        service.cached = Arc::new(RwLock::new(Some(ZecRates {
+            zec_eur: price, zec_usd: price, zec_brl: price, zec_gbp: price, zec_cad: price,
+            zec_jpy: price, zec_mxn: price, zec_ars: price, zec_ngn: price, zec_chf: price,
+            zec_inr: price,
+            updated_at: crate::timefmt::now(),
+        })));
+        service
     }
 
     pub async fn get_rates(&self) -> anyhow::Result<ZecRates> {

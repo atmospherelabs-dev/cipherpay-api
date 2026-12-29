@@ -16,6 +16,7 @@ mod payment_links;
 mod prices;
 mod products;
 mod referrals;
+mod registers;
 #[cfg(test)]
 mod repair_tests;
 mod scanner;

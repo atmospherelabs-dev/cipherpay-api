@@ -45,6 +45,23 @@ pub struct Invoice {
     pub campaign_counted: i32,
     pub confirmed_rate: Option<f64>,
     pub confirmed_fiat_amount: Option<f64>,
+    /// Set when the merchant cancelled the invoice. Its status is `expired`, and unlike
+    /// other expired invoices it can never be reopened.
+    #[sqlx(default)]
+    pub cancelled_at: Option<String>,
+    /// The merchant's own order or sale number.
+    #[sqlx(default)]
+    pub external_reference: Option<String>,
+    #[sqlx(default)]
+    pub register_id: Option<String>,
+    /// Confirmations this invoice waits for, if not the server's setting.
+    #[serde(skip_serializing)]
+    #[sqlx(default)]
+    pub required_confirmations: Option<i64>,
+    /// Received after the invoice closed, and so not counted as paid.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub late_zatoshis: i64,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -57,7 +74,7 @@ pub struct InvoiceStatus {
     pub price_zatoshis: i64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CreateInvoiceRequest {
     pub product_id: Option<String>,
     pub price_id: Option<String>,
@@ -67,6 +84,24 @@ pub struct CreateInvoiceRequest {
     pub amount: f64,
     pub currency: Option<String>,
     pub refund_address: Option<String>,
+    /// The merchant's own order or sale number.
+    pub reference: Option<String>,
+}
+
+/// Set by the server, never by the request body.
+#[derive(Debug, Default)]
+pub struct InvoiceOptions {
+    pub idempotency_key: Option<String>,
+    pub register_id: Option<String>,
+    pub required_confirmations: Option<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// Cancelled now or earlier.
+    Cancelled,
+    /// Paid, part paid, expired or never opened: nothing was changed.
+    NotOpen,
 }
 
 #[derive(Debug, Serialize)]
@@ -84,6 +119,8 @@ pub struct CreateInvoiceResponse {
     pub payment_address: String,
     pub zcash_uri: String,
     pub expires_at: String,
+    pub status: String,
+    pub reference: Option<String>,
 }
 
 pub struct FeeConfig {

@@ -210,13 +210,16 @@ const INVOICE_COLUMNS: &str = "id, merchant_id, memo_code, product_id, product_n
     orchard_receiver_hex, diversifier_index,
     price_zatoshis, received_zatoshis,
     payment_link_id, is_donation, campaign_counted,
-    confirmed_rate, confirmed_fiat_amount";
+    confirmed_rate, confirmed_fiat_amount,
+    cancelled_at, external_reference, register_id,
+    (SELECT COALESCE(SUM(l.zatoshis), 0) FROM late_payments l WHERE l.invoice_id = invoices.id) AS late_zatoshis";
 
-/// A payment arrived but did not cover the invoice. Limited to recent invoices
+/// A payment arrived but did not cover the invoice, or came after it closed. Limited to recent invoices
 /// because an expired one can never be cleared.
 macro_rules! needs_attention {
     () => {
-        "(received_zatoshis > 0 AND status IN ('underpaid', 'expired')
+        "((received_zatoshis > 0 AND status IN ('underpaid', 'expired')
+           OR EXISTS (SELECT 1 FROM late_payments l WHERE l.invoice_id = invoices.id))
           AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 days'))"
     };
 }
@@ -246,6 +249,7 @@ pub(super) const INVOICE_FILTER_SQL: &str = concat!(
      AND (?5 IS NULL OR created_at <= ?5)
      AND (?6 IS NULL OR id = ?6
           OR instr(lower(memo_code), lower(?6)) > 0
+          OR instr(lower(COALESCE(external_reference, '')), lower(?6)) > 0
           OR instr(lower(COALESCE(product_name, '')), lower(?6)) > 0)"
 );
 

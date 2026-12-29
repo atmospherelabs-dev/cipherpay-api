@@ -539,6 +539,12 @@ const MAX_BLOCKS_CATCHUP: u64 = 1000;
 /// blocks only rescans a little more, while underestimating it skips blocks that
 /// may hold payments for pending invoices.
 const MIN_TARGET_BLOCK_SPACING_SECS: u64 = 25;
+/// The longest target spacing, to turn unread blocks into time without falling short.
+const MAX_TARGET_BLOCK_SPACING_SECS: i64 = 75;
+/// How long after its deadline a payment to a closed invoice is still reported.
+const LATE_PAYMENT_WINDOW: Duration = Duration::days(1);
+/// About a month of blocks.
+const MAX_LATE_LOOKBACK_BLOCKS: i64 = 100_000;
 /// Extra blocks rescanned before the oldest relevant item (about two hours at 25 s),
 /// covering clock skew and blocks arriving faster than the target.
 const RELEVANCE_SAFETY_MARGIN_BLOCKS: u64 = 300;
@@ -551,12 +557,20 @@ fn earliest_relevant_height(current_height: u64, secs_ago: u64) -> u64 {
     current_height.saturating_sub(blocks_ago)
 }
 
-/// Find the earliest `created_at` across pending invoices and active campaigns.
+/// Find the earliest time a payment to these could have been mined and not yet read.
+/// An invoice that timed out was watched until its deadline, so only later blocks matter;
+/// one that was cancelled may have been paid just before.
 fn earliest_relevant_timestamp(
     pending: &[invoices::Invoice],
     campaigns: &[crate::payment_links::CampaignAddress],
 ) -> Option<String> {
-    let invoice_earliest = pending.iter().map(|i| i.created_at.as_str()).min();
+    let invoice_earliest = pending
+        .iter()
+        .map(|i| match i.status.as_str() {
+            "expired" if i.cancelled_at.is_none() => i.expires_at.as_str(),
+            _ => i.created_at.as_str(),
+        })
+        .min();
     let campaign_earliest = campaigns.iter().map(|c| c.created_at.as_str()).min();
     match (invoice_earliest, campaign_earliest) {
         (Some(a), Some(b)) => Some(std::cmp::min(a, b).to_string()),
@@ -709,7 +723,9 @@ async fn scan_blocks(
                     pool,
                     http,
                     &config.cipherscan_api_url,
-                    config.invoice_confirmations,
+                    invoice
+                        .required_confirmations
+                        .map_or(config.invoice_confirmations, |n| n.max(1) as u64),
                     &invoice.id,
                 )
                 .await
@@ -754,14 +770,22 @@ async fn scan_blocks(
 
     // Read again after the tip: an invoice created since the first read could be paid in
     // a block at or below it, and those blocks are not visited again.
-    let pending = invoices::get_pending_invoices(pool).await?;
-
     let persisted_start = {
         // A first scan starts at the tip. Keep that start, so that if it fails the retry
         // reads the same block and not only the ones after it.
         let mut last = last_height.write().await;
         *last.get_or_insert(current_height.saturating_sub(1)) + 1
     };
+
+    // Closed invoices are included so that money sent to one is still reported. After an
+    // outage, look back as far as the blocks still to be read.
+    let unread = current_height.saturating_sub(persisted_start) as i64;
+    let closed_since = crate::timefmt::now()
+        - LATE_PAYMENT_WINDOW
+        - Duration::seconds(unread.min(MAX_LATE_LOOKBACK_BLOCKS) * MAX_TARGET_BLOCK_SPACING_SECS);
+    let mut pending = invoices::get_pending_invoices(pool).await?;
+    pending.extend(invoices::get_recently_closed_invoices(pool, closed_since).await?);
+
 
     let active_campaigns = crate::payment_links::get_active_campaign_addresses(pool)
         .await
@@ -896,20 +920,28 @@ async fn scan_blocks(
             let sent_at = block_time.map(|mined_at| mined_at - PAYMENT_GRACE);
             let price_time = sent_at.unwrap_or_else(crate::timefmt::now);
             for (invoice_id, (invoice, tx_total)) in &invoice_totals {
-        if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid, price_time).await? { continue; }
+                if !crate::crosschain::security::accepts_payment(pool, invoice_id, txid, price_time).await? { continue; }
                 if invoice_detection::is_dust(pool, invoice, txid, *tx_total).await? {
                     tracing::debug!(invoice_id, tx_total, "Ignoring dust payment in block");
                     continue;
                 }
                 if let Some(sent_at) = sent_at {
                     if !invoices::accepts_payment_sent_at(pool, invoice_id, sent_at).await? {
-                        tracing::debug!(invoice_id, "Ignoring payment mined after expiry");
+                        invoices::record_late_payment(pool, invoice_id, txid, *tx_total).await?;
                         continue;
                     }
                 }
 
                 let new_received =
                     invoices::record_payment(pool, invoice_id, txid, *tx_total, price_time).await?;
+                if !invoices::is_credited(pool, invoice_id, txid).await? {
+                    invoices::record_late_payment(pool, invoice_id, txid, *tx_total).await?;
+                    continue;
+                }
+                // It may have been reopened at a new price since the list was read.
+                let Some(invoice) = invoices::get_invoice(pool, invoice_id).await? else {
+                    continue;
+                };
 
                 let min = invoice.minimum_payment_zatoshis();
 
