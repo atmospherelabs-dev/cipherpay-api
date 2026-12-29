@@ -276,6 +276,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             // Tills in other point-of-sale systems (register token auth)
             .route("/register", web::get().to(registers::info))
             .route("/register/invoices", web::post().to(registers::create_invoice))
+            .route("/register/invoices", web::get().to(registers::list_invoices))
             .route("/register/invoices/{id}", web::get().to(registers::get_invoice))
             .route("/register/invoices/{id}/cancel", web::post().to(registers::cancel_invoice))
             // Invoice endpoints (API key auth)

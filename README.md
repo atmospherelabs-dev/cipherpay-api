@@ -169,6 +169,7 @@ Signature = HMAC-SHA256(`timestamp.body`, `webhook_secret`)
 | `DELETE` | `/api/merchants/me/registers/{id}` | Full / Session | Revoke a register |
 | `GET` | `/api/register` | Register token | Label, currency and confirmations of this register |
 | `POST` | `/api/register/invoices` | Register token | Create an invoice (`{amount, reference}`). `Idempotency-Key` header required. Once expired it cannot be reopened |
+| `GET` | `/api/register/invoices?reference=…` | Register token | Its own invoices for one sale, newest first (up to 50) |
 | `GET` | `/api/register/invoices/{id}` | Register token | Status of one of its own invoices |
 | `POST` | `/api/register/invoices/{id}/cancel` | Register token | Cancel one of its own invoices. 409 with the invoice if a payment arrived first |
 | **Subscriptions** | | | |

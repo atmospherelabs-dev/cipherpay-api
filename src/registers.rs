@@ -55,6 +55,8 @@ pub async fn migrate(pool: &SqlitePool) -> anyhow::Result<()> {
          ALTER TABLE invoices ADD COLUMN idempotency_hash TEXT;
          CREATE UNIQUE INDEX idx_invoices_idempotency
             ON invoices(merchant_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+         CREATE INDEX idx_invoices_register
+            ON invoices(register_id, external_reference) WHERE register_id IS NOT NULL;
          CREATE INDEX idx_invoices_closed ON invoices(expires_at) WHERE status = 'expired';
          CREATE TABLE late_payments (
             invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
@@ -142,6 +144,18 @@ pub async fn authenticate(pool: &SqlitePool, token: &str) -> anyhow::Result<Opti
     )))
     .bind(hash_key(token))
     .fetch_optional(pool)
+    .await?)
+}
+
+/// The invoices a register made for one sale of its point-of-sale system, newest first.
+pub async fn sale_invoices(pool: &SqlitePool, id: &str, reference: &str) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM invoices WHERE register_id = ? AND external_reference = ?
+         ORDER BY created_at DESC, rowid DESC LIMIT 50",
+    )
+    .bind(id)
+    .bind(reference)
+    .fetch_all(pool)
     .await?)
 }
 
@@ -247,6 +261,19 @@ mod tests {
         assert_eq!(call!(app, get & path, token, None, &json!({})).0, 200);
         assert_eq!(call!(app, get & path, second, None, &json!({})).0, 404);
         assert_eq!(call!(app, post & cancel, second, None, &json!({})).0, 404);
+
+        // A second attempt for the sale: both are found again, but not those of the other till.
+        let (_, retry) = call!(app, post "/api/register/invoices", token, Some("k-1"), &sale);
+        let made = |answer: Value| {
+            let list = answer["invoices"].as_array().unwrap().clone();
+            list.iter().map(|i| i["invoice_id"].clone()).collect::<Vec<_>>()
+        };
+        let list = "/api/register/invoices?reference=S-1";
+        let (status, found) = call!(app, get list, token, None, &json!({}));
+        assert_eq!((status, made(found)), (200, vec![retry["invoice_id"].clone(), first["invoice_id"].clone()]));
+        assert_eq!(made(call!(app, get list, second, None, &json!({})).1).len(), 1);
+        assert_eq!(made(call!(app, get "/api/register/invoices?reference=S-2", token, None, &json!({})).1).len(), 0);
+        assert_eq!(call!(app, get list, "nope", None, &json!({})).0, 401);
 
         for _ in 0..2 {
             let (status, body) = call!(app, post & cancel, token, None, &json!({}));

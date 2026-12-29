@@ -167,9 +167,6 @@ pub struct RegisterInvoiceRequest {
 }
 
 fn invoice_json(inv: &Invoice) -> serde_json::Value {
-    // A till's own clock may be wrong, so it is told how long is left, not only until when.
-    let seconds_left = crate::timefmt::parse_rfc3339(&inv.expires_at)
-        .map_or(0, |at| (at - crate::timefmt::now()).whole_seconds().max(0));
     serde_json::json!({
         "invoice_id": inv.id,
         "status": inv.status,
@@ -185,7 +182,7 @@ fn invoice_json(inv: &Invoice) -> serde_json::Value {
         "zcash_uri": inv.zcash_uri,
         "txid": inv.detected_txid,
         "expires_at": inv.expires_at,
-        "seconds_left": seconds_left,
+        "seconds_left": crate::timefmt::seconds_until(&inv.expires_at),
     })
 }
 
@@ -274,6 +271,39 @@ async fn own_invoice(
             Err(internal_error())
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaleQuery {
+    pub reference: String,
+}
+
+/// GET /api/register/invoices?reference= — the invoices this register made for one sale, newest
+/// first. A till that was reloaded finds out here whether the sale was already paid.
+pub async fn list_invoices(
+    req: HttpRequest,
+    pool: web::Data<SqlitePool>,
+    query: web::Query<SaleQuery>,
+) -> HttpResponse {
+    let register = match authenticate(&req, &pool).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let ids = match registers::sale_invoices(&pool, &register.id, &query.reference).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::error!(error = %e, "Failed to list register invoices");
+            return internal_error();
+        }
+    };
+    let mut invoices = Vec::with_capacity(ids.len());
+    for id in ids {
+        match own_invoice(&pool, &register, &id).await {
+            Ok(inv) => invoices.push(invoice_json(&inv)),
+            Err(r) => return r,
+        }
+    }
+    HttpResponse::Ok().json(serde_json::json!({ "invoices": invoices }))
 }
 
 /// GET /api/register/invoices/{id}

@@ -119,6 +119,8 @@ pub struct CreateInvoiceResponse {
     pub payment_address: String,
     pub zcash_uri: String,
     pub expires_at: String,
+    /// For devices whose own clock may be wrong.
+    pub seconds_left: i64,
     pub status: String,
     pub reference: Option<String>,
 }
