@@ -34,6 +34,15 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .finish()
         .expect("Failed to build auth rate limiter");
 
+    // Staff enter the PIN after every sale and the tills of a shop share one address.
+    // Wrong PINs have their own, much lower limit in `pos`.
+    let pos_pin_rate_limit = GovernorConfigBuilder::default()
+        .key_extractor(crate::api::client_ip::ClientIpKeyExtractor)
+        .seconds_per_request(2)
+        .burst_size(30)
+        .finish()
+        .expect("Failed to build POS PIN rate limiter");
+
     let session_rate_limit = GovernorConfigBuilder::default()
         .key_extractor(crate::api::client_ip::ClientIpKeyExtractor)
         .seconds_per_request(30)
@@ -169,11 +178,16 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
                     .route("/me/pos-pin", web::put().to(pos::set_pin))
                     .route("/me/pos-pin", web::get().to(pos::has_pin)),
             )
+            // Before the /auth scope, whose limit is too low for a shop with several tills.
+            .service(
+                web::resource("/auth/pos-session")
+                    .wrap(Governor::new(&pos_pin_rate_limit))
+                    .route(web::post().to(pos::create_pos_session)),
+            )
             .service(
                 web::scope("/auth")
                     .wrap(Governor::new(&auth_rate_limit))
                     .route("/session", web::post().to(auth::create_session))
-                    .route("/pos-session", web::post().to(pos::create_pos_session))
                     .route("/logout", web::post().to(auth::logout))
                     .route("/recover", web::post().to(auth::recover))
                     .route("/recover/confirm", web::post().to(auth::recover_confirm))

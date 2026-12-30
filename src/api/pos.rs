@@ -2,11 +2,51 @@ use crate::timefmt::TimestampExt;
 use actix_web::{web, HttpRequest, HttpResponse};
 use serde::Deserialize;
 use sqlx::SqlitePool;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::merchants;
 
 const POS_SESSION_HOURS: i64 = 4;
+
+/// Wrong PINs per address: 5 at once, then one every 10 seconds. A PIN has only 10,000 values.
+static GUESSES: LazyLock<Guesses> = LazyLock::new(Guesses::default);
+const GUESS_BURST: u32 = 5;
+const GUESS_EVERY: Duration = Duration::from_secs(10);
+
+/// When each address will have no wrong PIN left counted against it.
+#[derive(Default)]
+struct Guesses(Mutex<HashMap<IpAddr, Instant>>);
+
+impl Guesses {
+    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, Instant>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counted before the PIN is checked, so guesses sent together cannot slip through.
+    fn take(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut clear_at = self.lock();
+        if clear_at.len() > 1000 {
+            clear_at.retain(|_, at| *at > now);
+        }
+        let next = clear_at.get(&ip).map_or(now, |at| (*at).max(now)) + GUESS_EVERY;
+        let allowed = next <= now + GUESS_EVERY * GUESS_BURST;
+        if allowed {
+            clear_at.insert(ip, next);
+        }
+        allowed
+    }
+
+    /// The PIN was right: this attempt does not count. Earlier wrong ones still do.
+    fn give_back(&self, ip: IpAddr) {
+        if let Some(at) = self.lock().get_mut(&ip) {
+            *at -= GUESS_EVERY;
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct SetPinRequest {
@@ -106,6 +146,13 @@ pub async fn create_pos_session(
         }));
     }
 
+    let ip = super::client_ip::client_bucket(&req);
+    if !GUESSES.take(ip, Instant::now()) {
+        return HttpResponse::TooManyRequests()
+            .insert_header(("Retry-After", GUESS_EVERY.as_secs().to_string()))
+            .json(serde_json::json!({ "error": "Too many wrong PINs. Wait 10 seconds." }));
+    }
+
     // Identify the merchant: either from an existing dashboard session
     // or from the merchant_id provided by the device (set during POS setup).
     let merchant = if let Some(m) = super::auth::resolve_session(&req, &pool).await {
@@ -160,6 +207,8 @@ pub async fn create_pos_session(
         }
     }
 
+    GUESSES.give_back(ip);
+
     // Create a POS-scoped session
     let session_id = uuid::Uuid::new_v4().to_string();
     let expires_at = (crate::timefmt::now() + crate::timefmt::Duration::hours(POS_SESSION_HOURS))
@@ -187,4 +236,102 @@ pub async fn create_pos_session(
         "merchant_name": merchant.name,
         "pos_scoped": true,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{test, App};
+
+    macro_rules! app {
+        ($pool:expr) => {
+            test::init_service(
+                App::new()
+                    .app_data(web::Data::new($pool.clone()))
+                    .app_data(web::Data::new(crate::scanner::test_config("http://127.0.0.1:9".into())))
+                    .configure(crate::api::configure),
+            )
+            .await
+        };
+    }
+
+    macro_rules! sign_in {
+        ($app:expr, $ip:expr, $merchant:expr, $pin:expr) => {{
+            let req = test::TestRequest::post()
+                .uri("/api/auth/pos-session")
+                .peer_addr(format!("{}:1", $ip).parse().unwrap())
+                .set_json(serde_json::json!({ "merchant_id": $merchant, "pin": $pin }))
+                .to_request();
+            test::call_service(&$app, req).await.status().as_u16()
+        }};
+    }
+
+    async fn shop() -> SqlitePool {
+        let pool = crate::repair_tests::pool().await;
+        for id in ["m", "other"] {
+            crate::repair_tests::merchant(&pool, id).await;
+        }
+        sqlx::query("UPDATE merchants SET pos_pin_hash = ?")
+            .bind(merchants::hash_key("4821"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool
+    }
+
+    #[actix_web::test]
+    async fn busy_tills_sign_in_but_wrong_pins_stay_limited() {
+        let pool = shop().await;
+        let app = app!(pool);
+        for _ in 0..20 {
+            assert_eq!(sign_in!(app, "203.0.113.1", "m", "4821"), 200);
+        }
+
+        // Right PINs in between neither use up nor reset the wrong ones, and another shop or an
+        // unknown one does not give more.
+        for (merchant, pin) in [("m", "0000"), ("m", "0001"), ("other", "0002"), ("nobody", "0003"), ("m", "0004")] {
+            assert_eq!(sign_in!(app, "203.0.113.2", merchant, pin), 401);
+            if pin != "0004" {
+                assert_eq!(sign_in!(app, "203.0.113.2", "m", "4821"), 200);
+            }
+        }
+        // Not even the right PIN is told apart any more.
+        assert_eq!(sign_in!(app, "203.0.113.2", "m", "0005"), 429);
+        assert_eq!(sign_in!(app, "203.0.113.2", "m", "4821"), 429);
+        assert_eq!(sign_in!(app, "203.0.113.3", "m", "4821"), 200);
+    }
+
+    #[actix_web::test]
+    async fn sign_ins_as_a_whole_are_limited_and_other_auth_keeps_its_limit() {
+        let pool = shop().await;
+        let app = app!(pool);
+        let mut allowed = 0;
+        for _ in 0..40 {
+            if sign_in!(app, "203.0.113.4", "m", "4821") == 200 {
+                allowed += 1;
+            }
+        }
+        assert!((30..36).contains(&allowed), "{allowed}");
+
+        let mut last = 0;
+        for _ in 0..7 {
+            let req = test::TestRequest::post()
+                .uri("/api/auth/logout")
+                .peer_addr("203.0.113.5:1".parse().unwrap())
+                .to_request();
+            last = test::call_service(&app, req).await.status().as_u16();
+        }
+        assert_eq!(last, 429);
+    }
+
+    #[actix_web::test]
+    async fn one_wrong_pin_is_forgiven_every_ten_seconds() {
+        let (guesses, ip, start) = (Guesses::default(), IpAddr::from([203, 0, 113, 9]), Instant::now());
+        let at = |secs| start + Duration::from_secs(secs);
+        assert_eq!((0..8).filter(|_| guesses.take(ip, start)).count(), 5);
+        assert!(!guesses.take(ip, at(9)));
+        assert!(guesses.take(ip, at(10)));
+        assert!(!guesses.take(ip, at(10)));
+        assert_eq!((0..8).filter(|_| guesses.take(ip, at(1000))).count(), 5);
+    }
 }
