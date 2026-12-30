@@ -46,6 +46,11 @@ fn bucket(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The caller as the rate limits see it.
+pub fn client_bucket(req: &actix_web::HttpRequest) -> IpAddr {
+    client_ip(req).map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), bucket)
+}
+
 /// Governor key extractor that rate-limits per real client, not per proxy.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClientIpKeyExtractor;
