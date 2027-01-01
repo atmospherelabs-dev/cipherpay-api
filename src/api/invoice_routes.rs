@@ -226,16 +226,7 @@ pub async fn qr_code(
     let left = invoice.price_zatoshis - invoice.received_zatoshis;
     let uri = if invoice.status == "underpaid" && left > 0 {
         // The rest of the price, not all of it again.
-        match crate::invoices::payment_uri(
-            &invoice.payment_address,
-            left,
-            &invoice.memo_code,
-            &invoice.id,
-            None,
-        ) {
-            Ok(uri) => uri,
-            Err(_) => return actix_web::HttpResponse::InternalServerError().finish(),
-        }
+        crate::invoices::payment_uri(&invoice.payment_address, left, &invoice.memo_code)
     } else if invoice.zcash_uri.is_empty() {
         let memo_b64 =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(invoice.memo_code.as_bytes());

@@ -217,24 +217,11 @@ async fn main() -> anyhow::Result<()> {
             let ufvk_map: std::collections::HashMap<String, String> =
                 merchants.into_iter().map(|m| (m.id, m.ufvk)).collect();
 
-            let fee_config = if sub_config.fee_enabled() {
-                sub_config
-                    .fee_address
-                    .as_ref()
-                    .map(|addr| crate::invoices::FeeConfig {
-                        fee_address: addr.clone(),
-                        fee_rate: sub_config.fee_rate,
-                    })
-            } else {
-                None
-            };
-
             if let Err(e) = subscriptions::process_renewals(
                 &sub_pool,
                 &sub_http,
                 &sub_config.encryption_key,
                 &ufvk_map,
-                fee_config.as_ref(),
             )
             .await
             {

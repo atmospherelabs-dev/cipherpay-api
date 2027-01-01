@@ -347,6 +347,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_large_invoice_asks_the_buyer_to_pay_only_the_merchant() {
+        let pool = crate::repair_tests::pool().await;
+        crate::repair_tests::merchant(&pool, "m").await;
+        let ufvk = crate::scanner::decrypt::tests::payment_to_test_merchant().1;
+        let rates = PriceService::fixed(50.0).get_rates().await.unwrap();
+        let req = crate::invoices::CreateInvoiceRequest { amount: 500.0, ..Default::default() };
+        let made = crate::invoices::create_invoice(&pool, "m", &ufvk, &req, &rates, 30, &Default::default()).await.unwrap();
+        let single = |uri: &str| {
+            let paid = crate::invoices::payment_request::parse_uri(uri).unwrap();
+            assert_eq!(paid, [(made.payment_address.clone(), 1_000_000_000, made.memo_code.clone())]);
+            assert!(uri.starts_with(&format!("zcash:{}?", made.payment_address)));
+        };
+        single(&made.zcash_uri);
+
+        sqlx::query("UPDATE invoices SET status='expired'").execute(&pool).await.unwrap();
+        let reopened = crate::invoices::finalize_invoice(&pool, &made.invoice_id, &rates).await.unwrap();
+        single(&reopened.zcash_uri);
+    }
+
+    #[tokio::test]
     async fn the_same_request_twice_at_once_makes_one_invoice() {
         let path = std::env::temp_dir().join(format!("cipherpay-idem-{}.db", Uuid::new_v4()));
         let pool = crate::db::create_pool(&format!("sqlite:{}", path.display())).await.unwrap();
@@ -355,7 +375,7 @@ mod tests {
         let rates = PriceService::fixed(50.0).get_rates().await.unwrap();
         let req = crate::invoices::CreateInvoiceRequest { amount: 5.0, ..Default::default() };
         let options = crate::invoices::InvoiceOptions { idempotency_key: Some("k".into()), ..Default::default() };
-        let make = || crate::invoices::create_invoice(&pool, "m", &ufvk, &req, &rates, 30, None, &options);
+        let make = || crate::invoices::create_invoice(&pool, "m", &ufvk, &req, &rates, 30, &options);
         let (a, b, c) = tokio::join!(make(), make(), make());
         assert_eq!([a.is_ok(), b.is_ok(), c.is_ok()].iter().filter(|ok| **ok).count(), 1);
         assert_eq!(invoices(&pool).await, 1);

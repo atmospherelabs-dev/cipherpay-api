@@ -365,7 +365,6 @@ pub async fn trigger_renewals(
         &http,
         &config.encryption_key,
         &empty_ufvks,
-        None,
     )
     .await
     {

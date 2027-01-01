@@ -322,7 +322,6 @@ pub async fn process_renewals(
     http: &reqwest::Client,
     encryption_key: &str,
     merchant_ufvks: &std::collections::HashMap<String, String>,
-    fee_config: Option<&crate::invoices::FeeConfig>,
 ) -> anyhow::Result<u32> {
     let now_str = crate::timefmt::now().format_z();
     let mut actions = 0u32;
@@ -484,7 +483,6 @@ pub async fn process_renewals(
             &price.currency,
             Some(&price.id),
             &sub.current_period_end,
-            fee_config,
         )
         .await
         {
@@ -966,7 +964,6 @@ mod tests {
             &reqwest::Client::new(),
             "test_key",
             &std::collections::HashMap::new(),
-            None,
         )
         .await
         .unwrap();
@@ -1017,7 +1014,7 @@ mod tests {
         };
 
         for _ in 0..2 {
-            let invoice = crate::invoices::finalize_invoice(&pool, "unpaid_invoice", &rates, None)
+            let invoice = crate::invoices::finalize_invoice(&pool, "unpaid_invoice", &rates)
                 .await
                 .unwrap();
             assert_eq!(invoice.status, "pending");
@@ -1043,7 +1040,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let err = crate::invoices::finalize_invoice(&pool, "unpaid_invoice", &rates, None)
+        let err = crate::invoices::finalize_invoice(&pool, "unpaid_invoice", &rates)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("billing period has ended"));
@@ -1052,7 +1049,6 @@ mod tests {
             &reqwest::Client::new(),
             "test_key",
             &std::collections::HashMap::new(),
-            None,
         )
         .await
         .unwrap();
@@ -1315,7 +1311,7 @@ mod tests {
 
         let http = reqwest::Client::new();
         let ufvks = std::collections::HashMap::new();
-        let actions = process_renewals(&pool, &http, "test_key", &ufvks, None)
+        let actions = process_renewals(&pool, &http, "test_key", &ufvks)
             .await
             .unwrap();
         assert!(actions > 0);
@@ -1344,7 +1340,7 @@ mod tests {
 
         let http = reqwest::Client::new();
         let ufvks = std::collections::HashMap::new();
-        let actions = process_renewals(&pool, &http, "test_key", &ufvks, None)
+        let actions = process_renewals(&pool, &http, "test_key", &ufvks)
             .await
             .unwrap();
         assert_eq!(actions, 0);

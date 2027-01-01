@@ -125,11 +125,6 @@ pub struct CreateInvoiceResponse {
     pub reference: Option<String>,
 }
 
-pub struct FeeConfig {
-    pub fee_address: String,
-    pub fee_rate: f64,
-}
-
 impl Invoice {
     pub fn minimum_payment_zatoshis(&self) -> i64 {
         if self.exact_payment {

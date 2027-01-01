@@ -625,7 +625,7 @@ async fn an_invoice_reopened_after_expiry_is_still_paid_normally() {
     shop.invoice(ago(5)).await;
     sqlx::query("UPDATE invoices SET status = 'expired' WHERE id = 'inv'").execute(&shop.pool).await.unwrap();
     let rates = PriceService::fixed(100.0).get_rates().await.unwrap();
-    invoices::finalize_invoice(&shop.pool, "inv", &rates, None).await.unwrap();
+    invoices::finalize_invoice(&shop.pool, "inv", &rates).await.unwrap();
     sqlx::query("UPDATE invoices SET price_zatoshis = ? WHERE id = 'inv'")
         .bind(PAID).execute(&shop.pool).await.unwrap();
     shop.mine(HEIGHT, now(), vec![COINBASE, payment()]).await;
