@@ -115,34 +115,6 @@ pub async fn billing_settle(
         }
     };
 
-    let summary =
-        match crate::billing::get_billing_summary(pool.get_ref(), &merchant.id, &config).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!(error = %e, "Failed to get billing for settle");
-                return actix_web::HttpResponse::InternalServerError().json(serde_json::json!({
-                    "error": "Internal error"
-                }));
-            }
-        };
-
-    if summary.outstanding_zatoshis <= 0 {
-        return actix_web::HttpResponse::Ok().json(serde_json::json!({
-            "message": "No outstanding balance",
-            "outstanding_zec": 0.0,
-        }));
-    }
-
-    const MIN_SETTLEMENT_ZATOSHIS: i64 = 5_000_000;
-    const MIN_SETTLEMENT_ZEC: f64 = 0.05;
-    if summary.outstanding_zatoshis < MIN_SETTLEMENT_ZATOSHIS {
-        return actix_web::HttpResponse::BadRequest().json(serde_json::json!({
-            "error": format!("Outstanding balance ({:.6} ZEC) is below the minimum settlement amount ({:.2} ZEC). Fees will carry over until the threshold is reached.", summary.outstanding_zec, MIN_SETTLEMENT_ZEC),
-            "outstanding_zec": summary.outstanding_zec,
-            "min_settlement_zec": MIN_SETTLEMENT_ZEC,
-        }));
-    }
-
     let rates = match price_service.get_rates().await {
         Ok(r) => r,
         Err(_) => crate::invoices::pricing::ZecRates {
@@ -161,34 +133,28 @@ pub async fn billing_settle(
         },
     };
 
-    match crate::billing::create_settlement_invoice(
+    match crate::billing::settle(
         pool.get_ref(),
         &merchant.id,
-        summary.outstanding_zatoshis,
         &fee_address,
         rates.zec_eur,
         rates.zec_usd,
     )
     .await
     {
-        Ok(invoice_id) => {
-            if let Some(cycle) = &summary.current_cycle {
-                let _ = sqlx::query(
-                    "UPDATE billing_cycles SET settlement_invoice_id = ?, status = 'invoiced',
-                     grace_until = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+7 days')
-                     WHERE id = ? AND status = 'open'",
-                )
-                .bind(&invoice_id)
-                .bind(&cycle.id)
-                .execute(pool.get_ref())
-                .await;
-            }
-
+        Ok(Some((invoice_id, owed))) => {
             actix_web::HttpResponse::Created().json(serde_json::json!({
                 "invoice_id": invoice_id,
-                "outstanding_zec": summary.outstanding_zec,
+                "outstanding_zec": crate::invoices::zatoshis_to_zec(owed),
                 "message": "Settlement invoice created. Pay to restore full access.",
             }))
+        }
+        Ok(None) => actix_web::HttpResponse::Ok().json(serde_json::json!({
+            "message": "No outstanding balance",
+            "outstanding_zec": 0.0,
+        })),
+        Err(e) if e.is::<crate::billing::BillNeedsReview>() => {
+            actix_web::HttpResponse::Conflict().json(serde_json::json!({ "error": e.to_string() }))
         }
         Err(e) => {
             tracing::error!(error = %e, "Failed to create settlement invoice");
