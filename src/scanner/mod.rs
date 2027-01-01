@@ -672,9 +672,10 @@ async fn scan_blocks(
 ) -> anyhow::Result<Option<OffsetDateTime>> {
     if config.fee_enabled() {
         billing::credit_unapplied_receipts(pool).await?;
+        // Only older invoices asked the buyer to pay the fee too.
         let fees: Vec<(String,String)>=sqlx::query_as("SELECT p.invoice_id,p.txid FROM invoice_payments p JOIN invoices i ON i.id=p.invoice_id
             LEFT JOIN direct_fee_checks c ON c.invoice_id=p.invoice_id AND c.txid=p.txid
-            WHERE i.status='confirmed' AND (c.next_check IS NULL OR c.next_check<strftime('%s','now'))
+            WHERE i.status='confirmed' AND i.zcash_uri LIKE '%&address.1=%' AND (c.next_check IS NULL OR c.next_check<strftime('%s','now'))
             AND NOT EXISTS(SELECT 1 FROM direct_fee_receipts r WHERE r.invoice_id=p.invoice_id AND r.txid=p.txid)
             ORDER BY COALESCE(c.next_check,0) LIMIT 8")
             .fetch_all(pool).await?;

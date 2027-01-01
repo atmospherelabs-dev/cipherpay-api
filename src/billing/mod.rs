@@ -45,13 +45,7 @@ pub async fn get_billing_summary(
     .fetch_one(pool)
     .await?;
 
-    let current_cycle: Option<BillingCycle> = sqlx::query_as(
-        "SELECT * FROM billing_cycles WHERE merchant_id = ? AND status IN ('open', 'invoiced')
-         ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(merchant_id)
-    .fetch_optional(pool)
-    .await?;
+    let current_cycle = cycle_to_pay(pool, merchant_id).await?;
 
     let (total_fees, auto_collected, outstanding) = match &current_cycle {
         Some(c) => (c.total_fees_zec, c.auto_collected_zec, c.outstanding_zec),
@@ -92,6 +86,111 @@ pub async fn get_billing_summary(
         outstanding_zatoshis,
         settlement_invoice_status,
     })
+}
+
+/// The oldest unpaid bill, or the open cycle when every bill is paid. Closing a cycle opens
+/// an empty one, which must not hide the bill.
+async fn cycle_to_pay(
+    db: impl sqlx::SqliteExecutor<'_>,
+    merchant_id: &str,
+) -> anyhow::Result<Option<BillingCycle>> {
+    Ok(sqlx::query_as(
+        "SELECT * FROM billing_cycles
+         WHERE merchant_id = ? AND status IN ('open', 'invoiced', 'past_due', 'suspended')
+         ORDER BY status = 'open', period_start LIMIT 1",
+    )
+    .bind(merchant_id)
+    .fetch_optional(db)
+    .await?)
+}
+
+/// The merchant's status follows their worst unpaid bill.
+async fn refresh_billing_status(
+    db: impl sqlx::SqliteExecutor<'_>,
+    merchant_id: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE merchants SET billing_status = COALESCE(
+            (SELECT status FROM billing_cycles
+             WHERE merchant_id = merchants.id AND status IN ('past_due', 'suspended')
+             ORDER BY status = 'suspended' DESC LIMIT 1), 'active')
+         WHERE id = ?",
+    )
+    .bind(merchant_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+fn grace_days(trust_tier: &str) -> i64 {
+    if trust_tier == "trusted" { 14 } else { 7 }
+}
+
+/// Money reached this bill's invoice after it expired, or only part of it did. Another
+/// invoice would charge the merchant twice, so a person has to look at it.
+#[derive(Debug, thiserror::Error)]
+#[error("A payment for this bill arrived late or incomplete. Please contact support.")]
+pub struct BillNeedsReview;
+
+/// The invoice that pays what the merchant owes, and the amount owed. Returns the bill's
+/// current invoice while it can be paid. `None` when nothing is owed.
+pub async fn settle(
+    pool: &SqlitePool,
+    merchant_id: &str,
+    fee_address: &str,
+    zec_eur_rate: f64,
+    zec_usd_rate: f64,
+) -> anyhow::Result<Option<(String, i64)>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some(cycle) = cycle_to_pay(&mut *tx, merchant_id).await? else { return Ok(None) };
+    if cycle.outstanding_zatoshis <= 0 {
+        return Ok(None);
+    }
+    if let Some(id) = cycle.settlement_invoice_id {
+        let (status, received): (String, bool) = sqlx::query_as(
+            "SELECT status, received_zatoshis > 0
+                OR EXISTS (SELECT 1 FROM late_payments l WHERE l.invoice_id = invoices.id)
+             FROM invoices WHERE id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if status != "expired" {
+            return Ok(Some((id, cycle.outstanding_zatoshis)));
+        }
+        if received {
+            return Err(BillNeedsReview.into());
+        }
+    }
+    let id = create_settlement_invoice(
+        &mut *tx,
+        merchant_id,
+        cycle.outstanding_zatoshis,
+        fee_address,
+        zec_eur_rate,
+        zec_usd_rate,
+    )
+    .await?;
+    let tier: String =
+        sqlx::query_scalar("SELECT COALESCE(trust_tier, 'new') FROM merchants WHERE id = ?")
+            .bind(merchant_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let grace_until = (crate::timefmt::now() + Duration::days(grace_days(&tier))).format_z();
+    // An overdue bill stays overdue, with its own deadline, until it is paid.
+    sqlx::query(
+        "UPDATE billing_cycles SET settlement_invoice_id = ?,
+            grace_until = CASE WHEN status = 'open' THEN ? ELSE grace_until END,
+            status = CASE WHEN status = 'open' THEN 'invoiced' ELSE status END
+         WHERE id = ?",
+    )
+    .bind(&id)
+    .bind(&grace_until)
+    .bind(&cycle.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some((id, cycle.outstanding_zatoshis)))
 }
 
 pub async fn get_billing_history(
@@ -199,8 +298,8 @@ pub async fn ensure_billing_cycle(
     Ok(())
 }
 
-pub async fn create_settlement_invoice(
-    pool: &SqlitePool,
+async fn create_settlement_invoice(
+    db: impl sqlx::SqliteExecutor<'_>,
     merchant_id: &str,
     outstanding_zatoshis: i64,
     fee_address: &str,
@@ -210,7 +309,8 @@ pub async fn create_settlement_invoice(
     let id = Uuid::new_v4().to_string();
     let memo_code = format!("SETTLE-{}", &Uuid::new_v4().to_string()[..8].to_uppercase());
     let now = crate::timefmt::now();
-    let expires_at = (now + Duration::days(7))
+    // The amount is fixed in ZEC, so the bill stays payable after its due date.
+    let expires_at = (now + Duration::days(365))
         .format_z();
     let created_at = now.format_z();
 
@@ -245,7 +345,7 @@ pub async fn create_settlement_invoice(
     .bind(&expires_at)
     .bind(&created_at)
     .bind(price_zatoshis)
-    .execute(pool)
+    .execute(db)
     .await?;
 
     tracing::info!(merchant_id, outstanding_zec, price_eur, invoice_id = %id, "Settlement invoice created");
@@ -292,11 +392,7 @@ pub async fn process_billing_cycles(
                 "Billing cycle closed (below minimum, carrying over to next cycle)"
             );
         } else if let Some(fee_addr) = &config.fee_address {
-            let grace_days: i64 = match get_trust_tier(pool, &cycle.merchant_id).await?.as_str() {
-                "new" => 7,
-                "trusted" => 14,
-                _ => 7,
-            };
+            let grace_days = grace_days(&get_trust_tier(pool, &cycle.merchant_id).await?);
             let grace_until = (crate::timefmt::now() + Duration::days(grace_days))
                 .format_z();
 
@@ -386,11 +482,16 @@ pub async fn process_billing_cycles(
         }
     }
 
-    // 2. Enforce past due
+    // 2. Enforce past due, unless the payment is already on its way
     let overdue_cycles = sqlx::query_as::<_, BillingCycle>(
-        "SELECT * FROM billing_cycles WHERE status = 'invoiced' AND grace_until < ?",
+        "SELECT * FROM billing_cycles WHERE status = 'invoiced' AND grace_until < ?
+         AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.id = settlement_invoice_id
+             AND (i.status = 'confirmed'
+                 OR (i.status = 'detected' AND i.detected_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days'))
+                 OR (i.status = 'underpaid' AND outstanding_zatoshis < ?)))",
     )
     .bind(&now_str)
+    .bind(MIN_SETTLEMENT_ZATOSHIS)
     .fetch_all(pool)
     .await?;
 
@@ -400,10 +501,12 @@ pub async fn process_billing_cycles(
                 .bind(&cycle.id)
                 .execute(pool)
                 .await?;
-            sqlx::query("UPDATE merchants SET billing_status = 'active' WHERE id = ?")
-                .bind(&cycle.merchant_id)
+            // The amount moves to another bill: paying this invoice would no longer count.
+            sqlx::query("UPDATE invoices SET status = 'expired' WHERE id = ? AND status = 'pending'")
+                .bind(&cycle.settlement_invoice_id)
                 .execute(pool)
                 .await?;
+            refresh_billing_status(pool, &cycle.merchant_id).await?;
             tracing::info!(merchant_id = %cycle.merchant_id, outstanding = cycle.outstanding_zec, "Overdue cycle below minimum — carrying over");
             continue;
         }
@@ -411,10 +514,7 @@ pub async fn process_billing_cycles(
             .bind(&cycle.id)
             .execute(pool)
             .await?;
-        sqlx::query("UPDATE merchants SET billing_status = 'past_due' WHERE id = ?")
-            .bind(&cycle.merchant_id)
-            .execute(pool)
-            .await?;
+        refresh_billing_status(pool, &cycle.merchant_id).await?;
         tracing::warn!(merchant_id = %cycle.merchant_id, outstanding = cycle.outstanding_zec, "Merchant billing past due");
 
         if let Some(email) =
@@ -434,9 +534,14 @@ pub async fn process_billing_cycles(
 
     // 3. Enforce suspension (7 days after past_due for new, 14 for standard/trusted)
     let past_due_cycles =
-        sqlx::query_as::<_, BillingCycle>("SELECT * FROM billing_cycles WHERE status = 'past_due'")
-            .fetch_all(pool)
-            .await?;
+        sqlx::query_as::<_, BillingCycle>(
+            "SELECT * FROM billing_cycles WHERE status = 'past_due'
+             AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.id = settlement_invoice_id
+                 AND (i.status = 'confirmed'
+                     OR (i.status = 'detected' AND i.detected_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days'))))",
+        )
+        .fetch_all(pool)
+        .await?;
 
     for cycle in &past_due_cycles {
         let suspend_days: i64 = match get_trust_tier(pool, &cycle.merchant_id).await?.as_str() {
@@ -643,10 +748,7 @@ pub async fn check_settlement_payments(pool: &SqlitePool, config: &Config) -> an
             .execute(&mut *tx)
             .await?;
         }
-        sqlx::query("UPDATE merchants SET billing_status='active' WHERE id=?")
-            .bind(&cycle.merchant_id)
-            .execute(&mut *tx)
-            .await?;
+        refresh_billing_status(&mut *tx, &cycle.merchant_id).await?;
         tx.commit().await?;
         crate::referrals::reconcile(pool).await?;
 
@@ -676,4 +778,136 @@ async fn get_trust_tier(pool: &SqlitePool, merchant_id: &str) -> anyhow::Result<
             .fetch_one(pool)
             .await?;
     Ok(tier)
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    const PAST: &str = "2026-01-01T00:00:00Z";
+
+    async fn shop() -> (SqlitePool, Config) {
+        let pool = crate::repair_tests::pool().await;
+        crate::repair_tests::merchant(&pool, "m").await;
+        let mut config = crate::scanner::test_config(String::new());
+        config.fee_address = Some("u1fees".into());
+        config.fee_ufvk = Some("uview1fees".into());
+        config.fee_rate = 0.01;
+        (pool, config)
+    }
+
+    async fn cycle(pool: &SqlitePool, id: &str, status: &str, start: &str, owed: i64) {
+        sqlx::query(
+            "INSERT INTO billing_cycles (id, merchant_id, period_start, period_end, status, grace_until,
+                 total_fees_zatoshis, outstanding_zatoshis, total_fees_zec, outstanding_zec)
+             VALUES (?1, 'm', ?2, ?2, ?3, ?4, ?5, ?5, ?5 / 1e8, ?5 / 1e8)",
+        )
+        .bind(id).bind(start).bind(status).bind(PAST).bind(owed)
+        .execute(pool).await.unwrap();
+    }
+
+    async fn run(pool: &SqlitePool, sql: &'static str) {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+
+    async fn text(pool: &SqlitePool, sql: &'static str) -> String {
+        sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    }
+
+    async fn pay(pool: &SqlitePool, config: &Config, invoice: &str) {
+        sqlx::query("UPDATE invoices SET status='confirmed', received_zatoshis=price_zatoshis WHERE id=?")
+            .bind(invoice).execute(pool).await.unwrap();
+        check_settlement_payments(pool, config).await.unwrap();
+    }
+
+    async fn settle_now(pool: &SqlitePool) -> anyhow::Result<Option<(String, i64)>> {
+        settle(pool, "m", "u1fees", 900.0, 1000.0).await
+    }
+
+    const STATUS: &str = "SELECT billing_status FROM merchants WHERE id='m'";
+
+    #[tokio::test]
+    async fn an_unpaid_bill_stays_visible_and_payable_until_it_restores_the_account() {
+        let (pool, config) = shop().await;
+        cycle(&pool, "bill", "open", PAST, 6_000_000).await;
+        process_billing_cycles(&pool, &config, 900.0, 1000.0).await.unwrap();
+
+        // Closing it opened an empty cycle, which must not hide it.
+        let shown = get_billing_summary(&pool, "m", &config).await.unwrap();
+        assert_eq!(shown.outstanding_zatoshis, 6_000_000);
+        assert_eq!(shown.settlement_invoice_status.as_deref(), Some("pending"));
+        let (first, owed) = settle_now(&pool).await.unwrap().unwrap();
+        assert_eq!(owed, 6_000_000);
+        assert_eq!(settle_now(&pool).await.unwrap().unwrap().0, first);
+
+        run(&pool, "UPDATE billing_cycles SET grace_until='2026-01-02T00:00:00Z' WHERE id='bill'").await;
+        process_billing_cycles(&pool, &config, 900.0, 1000.0).await.unwrap();
+        assert_eq!(text(&pool, STATUS).await, "suspended");
+        assert_eq!(get_billing_summary(&pool, "m", &config).await.unwrap().outstanding_zatoshis, 6_000_000);
+
+        // Bills made before this fix expired after a week.
+        run(&pool, "UPDATE invoices SET status='expired'").await;
+        let (second, _) = settle_now(&pool).await.unwrap().unwrap();
+        assert_ne!(second, first);
+        assert_eq!(text(&pool, STATUS).await, "suspended");
+        pay(&pool, &config, &second).await;
+        assert_eq!(text(&pool, STATUS).await, "active");
+        assert_eq!(get_billing_summary(&pool, "m", &config).await.unwrap().outstanding_zatoshis, 0);
+        assert!(settle_now(&pool).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn paying_one_of_two_overdue_bills_does_not_restore_the_account() {
+        let (pool, config) = shop().await;
+        cycle(&pool, "new", "past_due", "2026-02-01T00:00:00Z", 7_000_000).await;
+        cycle(&pool, "old", "past_due", PAST, 6_000_000).await;
+        run(&pool, "UPDATE merchants SET billing_status='past_due'").await;
+        let (old, owed) = settle_now(&pool).await.unwrap().unwrap();
+        assert_eq!(owed, 6_000_000);
+        pay(&pool, &config, &old).await;
+        assert_eq!(text(&pool, STATUS).await, "past_due");
+        let (new, owed) = settle_now(&pool).await.unwrap().unwrap();
+        assert_eq!(owed, 7_000_000);
+        pay(&pool, &config, &new).await;
+        assert_eq!(text(&pool, STATUS).await, "active");
+    }
+
+    #[tokio::test]
+    async fn a_small_balance_can_be_paid_to_close_the_account() {
+        let (pool, config) = shop().await;
+        crate::repair_tests::invoice(&pool, "sale", "m").await;
+        cycle(&pool, "small", "open", PAST, 0).await;
+        create_fee_entry(&pool, "sale", "m", 0.01, 0.01).await.unwrap();
+        assert!(crate::merchants::delete_merchant(&pool, "m").await.is_err());
+        let (bill, owed) = settle_now(&pool).await.unwrap().unwrap();
+        assert_eq!(owed, 1_000_000);
+        pay(&pool, &config, &bill).await;
+        assert!(!crate::merchants::has_outstanding_balance(&pool, "m").await.unwrap());
+        crate::merchants::delete_merchant(&pool, "m").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_payment_on_its_way_stops_the_deadline_but_a_partial_one_does_not() {
+        for (status, expected) in [("detected", "active"), ("underpaid", "suspended")] {
+            let (pool, config) = shop().await;
+            cycle(&pool, "bill", "open", PAST, 6_000_000).await;
+            settle_now(&pool).await.unwrap();
+            run(&pool, "UPDATE billing_cycles SET grace_until='2026-01-02T00:00:00Z'").await;
+            sqlx::query("UPDATE invoices SET status=?, received_zatoshis=1, detected_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')")
+                .bind(status).execute(&pool).await.unwrap();
+            process_billing_cycles(&pool, &config, 900.0, 1000.0).await.unwrap();
+            assert_eq!(text(&pool, STATUS).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bill_paid_too_late_is_not_charged_twice() {
+        let (pool, _) = shop().await;
+        cycle(&pool, "bill", "open", PAST, 6_000_000).await;
+        let (bill, _) = settle_now(&pool).await.unwrap().unwrap();
+        run(&pool, "UPDATE invoices SET status='expired'").await;
+        sqlx::query("INSERT INTO late_payments (invoice_id, txid, zatoshis) VALUES (?, 'tx', 6000000)")
+            .bind(&bill).execute(&pool).await.unwrap();
+        assert!(settle_now(&pool).await.unwrap_err().is::<BillNeedsReview>());
+    }
 }
