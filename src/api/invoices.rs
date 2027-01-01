@@ -119,7 +119,6 @@ pub(super) async fn create_for(
         HttpResponse::ServiceUnavailable()
             .json(serde_json::json!({ "error": "Price feed unavailable" }))
     })?;
-    let fee_config = crate::billing::fee_config_for_merchant(pool, &merchant.id, config).await;
 
     match invoices::create_invoice(
         pool,
@@ -128,7 +127,6 @@ pub(super) async fn create_for(
         body,
         &rates,
         config.invoice_expiry_minutes,
-        fee_config.as_ref(),
         options,
     )
     .await
@@ -435,7 +433,6 @@ async fn resolve_merchant(
 /// Locks the ZEC exchange rate and starts the 15-minute payment window.
 pub async fn finalize(
     pool: web::Data<SqlitePool>,
-    config: web::Data<Config>,
     price_service: web::Data<PriceService>,
     path: web::Path<String>,
 ) -> HttpResponse {
@@ -451,14 +448,7 @@ pub async fn finalize(
         }
     };
 
-    let fee_config = match invoices::get_invoice(pool.get_ref(), &invoice_id).await {
-        Ok(Some(inv)) => {
-            crate::billing::fee_config_for_merchant(pool.get_ref(), &inv.merchant_id, &config).await
-        }
-        _ => None,
-    };
-
-    match invoices::finalize_invoice(pool.get_ref(), &invoice_id, &rates, fee_config.as_ref()).await
+    match invoices::finalize_invoice(pool.get_ref(), &invoice_id, &rates).await
     {
         Ok(inv) => {
             let received_zec = invoices::zatoshis_to_zec(inv.received_zatoshis);

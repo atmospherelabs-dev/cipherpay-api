@@ -662,9 +662,6 @@ async fn checkout(
         ..Default::default()
     };
 
-    let fee_config =
-        crate::billing::fee_config_for_merchant(pool.get_ref(), &merchant.id, &config).await;
-
     match crate::invoices::create_invoice(
         pool.get_ref(),
         &merchant.id,
@@ -672,7 +669,6 @@ async fn checkout(
         &invoice_req,
         &rates,
         config.invoice_expiry_minutes,
-        fee_config.as_ref(),
         &Default::default(),
     )
     .await

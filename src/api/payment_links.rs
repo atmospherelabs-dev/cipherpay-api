@@ -397,8 +397,6 @@ async fn resolve_donation(
         ..Default::default()
     };
 
-    let fee_config = crate::billing::fee_config_for_merchant(pool.get_ref(), &merchant.id, &config).await;
-
     match crate::invoices::create_invoice(
         pool.get_ref(),
         &merchant.id,
@@ -406,7 +404,6 @@ async fn resolve_donation(
         &invoice_req,
         &rates,
         config.invoice_expiry_minutes,
-        fee_config.as_ref(),
         &Default::default(),
     )
     .await
@@ -532,8 +529,6 @@ async fn resolve_payment(
         ..Default::default()
     };
 
-    let fee_config = crate::billing::fee_config_for_merchant(pool.get_ref(), &merchant.id, &config).await;
-
     match crate::invoices::create_invoice(
         pool.get_ref(),
         &merchant.id,
@@ -541,7 +536,6 @@ async fn resolve_payment(
         &invoice_req,
         &rates,
         config.invoice_expiry_minutes,
-        fee_config.as_ref(),
         &Default::default(),
     )
     .await

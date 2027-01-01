@@ -11,41 +11,25 @@ use crate::timefmt::Duration;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use amounts::MIN_FEE_ZEC;
-
 pub use amounts::{format_zec, zatoshis_to_zec, zec_to_zatoshis};
 pub use queries::{get_invoice, get_invoice_in, get_invoice_by_memo, get_invoice_status, get_pending_invoices, get_recently_closed_invoices};
-pub use types::{CancelOutcome, CreateInvoiceRequest, CreateInvoiceResponse, FeeConfig, Invoice, InvoiceOptions, InvoiceStatus};
+pub use types::{CancelOutcome, CreateInvoiceRequest, CreateInvoiceResponse, Invoice, InvoiceOptions, InvoiceStatus};
 
 fn generate_memo_code() -> String {
     let bytes: [u8; 4] = rand::random();
     format!("CP-{}", hex::encode(bytes).to_uppercase())
 }
 
-/// ZIP-321 request for the price and, when large enough, CipherPay's fee as a second output.
+/// ZIP-321 request that pays the whole price to the merchant. CipherPay's fee is billed to
+/// the merchant afterwards: many wallets refuse a request with a second recipient.
 /// Amounts come from the zatoshis the scanner compares with, never from a float.
 pub(crate) fn payment_uri(
     address: &str,
     price_zatoshis: i64,
     memo_code: &str,
-    invoice_id: &str,
-    fee_config: Option<&FeeConfig>,
-) -> anyhow::Result<String> {
-    let b64 = |memo: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(memo);
-    let amount = format_zec(price_zatoshis);
-    let memo = b64(memo_code);
-    if let Some(fc) = fee_config {
-        let fee = zatoshis_to_zec(price_zatoshis) * fc.fee_rate;
-        if fee >= MIN_FEE_ZEC {
-            return Ok(format!(
-                "zcash:?address={address}&amount={amount}&memo={memo}&address.1={}&amount.1={}&memo.1={}",
-                fc.fee_address,
-                format_zec(zec_to_zatoshis(fee)?),
-                b64(&format!("FEE-{invoice_id}")),
-            ));
-        }
-    }
-    Ok(format!("zcash:{address}?amount={amount}&memo={memo}"))
+) -> String {
+    let memo = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(memo_code);
+    format!("zcash:{address}?amount={}&memo={memo}", format_zec(price_zatoshis))
 }
 
 /// The invoice an earlier request with this key created. Fails if that request asked for
@@ -122,7 +106,6 @@ pub async fn create_invoice(
     req: &CreateInvoiceRequest,
     rates: &crate::invoices::pricing::ZecRates,
     expiry_minutes: i64,
-    fee_config: Option<&FeeConfig>,
     options: &InvoiceOptions,
 ) -> anyhow::Result<CreateInvoiceResponse> {
     let id = Uuid::new_v4().to_string();
@@ -165,7 +148,7 @@ pub async fn create_invoice(
         return Err(AmountTooSmall.into());
     }
     let idempotency_hash = options.idempotency_key.as_ref().map(|_| request_hash(req)).transpose()?;
-    let zcash_uri = payment_uri(payment_address, price_zatoshis, &memo_code, &id, fee_config)?;
+    let zcash_uri = payment_uri(payment_address, price_zatoshis, &memo_code);
 
 
     if let Some(price_id) = req.price_id.as_deref() {
@@ -623,7 +606,6 @@ pub async fn create_draft_invoice(
     currency: &str,
     price_id: Option<&str>,
     expires_at: &str,
-    fee_config: Option<&FeeConfig>,
 ) -> anyhow::Result<Invoice> {
     let id = Uuid::new_v4().to_string();
     let memo_code = generate_memo_code();
@@ -632,8 +614,6 @@ pub async fn create_draft_invoice(
     let div_index = crate::merchants::next_diversifier_index(pool, merchant_id).await?;
     let derived = crate::addresses::derive_invoice_address(merchant_ufvk, div_index)?;
     let payment_address = &derived.ua_string;
-
-    let _ = fee_config; // fee will be applied at finalization when ZEC amount is known
 
     sqlx::query(
         "INSERT INTO invoices (id, merchant_id, memo_code, product_name,
@@ -678,7 +658,6 @@ pub async fn finalize_invoice(
     pool: &SqlitePool,
     invoice_id: &str,
     rates: &crate::invoices::pricing::ZecRates,
-    fee_config: Option<&FeeConfig>,
 ) -> anyhow::Result<Invoice> {
     let invoice = get_invoice(pool, invoice_id)
         .await?
@@ -754,13 +733,7 @@ pub async fn finalize_invoice(
     let expires_at = (crate::timefmt::now() + Duration::minutes(15))
         .format_z();
 
-    let zcash_uri = payment_uri(
-        &invoice.payment_address,
-        price_zatoshis,
-        &invoice.memo_code,
-        &invoice.id,
-        fee_config,
-    )?;
+    let zcash_uri = payment_uri(&invoice.payment_address, price_zatoshis, &invoice.memo_code);
 
     let result = sqlx::query(
         "UPDATE invoices SET status = 'pending',

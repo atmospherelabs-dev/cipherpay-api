@@ -75,8 +75,8 @@ fn memo_text(b64: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Parse the ZIP-321 URIs this service writes: a single payment
-/// (`zcash:ADDR?amount=&memo=`) or indexed payments (`zcash:?address=...&address.1=...`).
+/// Parse this service's ZIP-321 URIs: a single payment (`zcash:ADDR?amount=&memo=`), or the
+/// indexed payments (`zcash:?address=...&address.1=...`) older invoices carry for the fee.
 pub fn parse_uri(uri: &str) -> Option<Vec<(String, i64, String)>> {
     let rest = uri.strip_prefix("zcash:")?;
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
