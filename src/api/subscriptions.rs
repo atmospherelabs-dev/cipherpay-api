@@ -63,7 +63,6 @@ pub async fn cancel(
             // Dispatch webhook for immediate cancels (at_period_end=false and status is now canceled)
             // Period-end cancels are handled by the hourly process_renewals job when they actually cancel
             if !at_period_end && sub.status == "canceled" {
-                let http = reqwest::Client::new();
                 let payload = serde_json::json!({
                     "subscription_id": sub.id,
                     "price_id": sub.price_id,
@@ -71,7 +70,6 @@ pub async fn cancel(
                 });
                 let _ = crate::webhooks::dispatch_event(
                     pool.get_ref(),
-                    &http,
                     &merchant.id,
                     "subscription.canceled",
                     payload,
@@ -179,7 +177,6 @@ pub async fn resume(
     match subscriptions::resume_subscription(pool.get_ref(), &sub_id, &merchant.id).await {
         Ok((Some(sub), was_paused)) => {
             if was_paused {
-                let http = reqwest::Client::new();
                 let payload = serde_json::json!({
                     "subscription_id": sub.id,
                     "price_id": sub.price_id,
@@ -188,7 +185,6 @@ pub async fn resume(
                 });
                 let _ = crate::webhooks::dispatch_event(
                     pool.get_ref(),
-                    &http,
                     &merchant.id,
                     "subscription.resumed",
                     payload,
@@ -288,7 +284,6 @@ pub async fn simulate_period_end(
         // Simulate a confirmed payment: advance the period and fire subscription.renewed
         match subscriptions::advance_subscription_period(pool.get_ref(), &sub_id).await {
             Ok(Some(new_sub)) => {
-                let http = reqwest::Client::new();
                 let payload = serde_json::json!({
                     "subscription_id": new_sub.id,
                     "simulated": true,
@@ -297,7 +292,6 @@ pub async fn simulate_period_end(
                 });
                 let _ = crate::webhooks::dispatch_event(
                     pool.get_ref(),
-                    &http,
                     &merchant.id,
                     "subscription.renewed",
                     payload,
@@ -356,13 +350,11 @@ pub async fn trigger_renewals(
         }));
     }
 
-    let http = reqwest::Client::new();
     // Empty UFVKs map — renewal invoice creation will skip address generation
     // but past_due and cancel logic will still work for testing
     let empty_ufvks = std::collections::HashMap::new();
     match subscriptions::process_renewals(
         pool.get_ref(),
-        &http,
         &config.encryption_key,
         &empty_ufvks,
     )

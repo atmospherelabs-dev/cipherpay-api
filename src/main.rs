@@ -88,8 +88,8 @@ async fn main() -> anyhow::Result<()> {
         .default_headers(scanner_headers)
         .build()?;
 
-    // Outbound client for merchant webhooks, Luma, email, etc.
-    // No service keys. Redirects disabled to prevent SSRF bypass.
+    // Outbound client for Luma, email, etc. No service keys, no redirects.
+    // Merchant webhooks use validation::webhook_client instead.
     let mut outbound_headers = reqwest::header::HeaderMap::new();
     outbound_headers.insert(
         "User-Agent",
@@ -127,13 +127,12 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let retry_pool = pool.clone();
-    let retry_http = http_client.clone();
     let retry_enc_key = config.encryption_key.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             tokio::select! { _ = interval.tick() => {}, _ = webhooks::notified() => {} }
-            let _ = webhooks::retry_failed(&retry_pool, &retry_http, &retry_enc_key).await;
+            let _ = webhooks::retry_failed(&retry_pool, &retry_enc_key).await;
         }
     });
 
@@ -195,7 +194,6 @@ async fn main() -> anyhow::Result<()> {
 
     // Subscription lifecycle engine (hourly)
     let sub_pool = pool.clone();
-    let sub_http = http_client.clone();
     let sub_config = config.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -219,7 +217,6 @@ async fn main() -> anyhow::Result<()> {
 
             if let Err(e) = subscriptions::process_renewals(
                 &sub_pool,
-                &sub_http,
                 &sub_config.encryption_key,
                 &ufvk_map,
             )

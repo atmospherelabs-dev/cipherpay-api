@@ -85,7 +85,7 @@ pub async fn run(
     price_service: PriceService,
 ) {
     // scanner_http: internal client for ZecBlock API calls (carries X-Service-Key)
-    // webhook_http: outbound client for merchant webhooks (no service keys, no redirects)
+    // webhook_http: outbound client for Luma (no service keys, no redirects)
     let http = scanner_http;
     let circuit_breaker = Arc::new(blocks::CircuitBreaker::new());
     let seen_txids: SeenTxids = Arc::new(RwLock::new(HashMap::new()));
@@ -1118,14 +1118,12 @@ async fn on_invoice_confirmed(
                                 "event_location": event_ctx.as_ref().and_then(|e| e.event_location.clone()),
                             });
                             let pool = pool.clone();
-                            let wh_http = outbound_http.clone();
                             let merchant_id = invoice.merchant_id.clone();
                             let enc_key = config.encryption_key.clone();
                             let inv_id = invoice.id.clone();
                             tokio::spawn(async move {
                                 if let Err(e) = webhooks::dispatch_event(
                                     &pool,
-                                    &wh_http,
                                     &merchant_id,
                                     "ticket.created",
                                     payload,
@@ -1171,7 +1169,6 @@ async fn on_invoice_confirmed(
                 });
                 if let Err(e) = crate::webhooks::dispatch_event(
                     pool,
-                    outbound_http,
                     &invoice.merchant_id,
                     "subscription.renewed",
                     payload,
@@ -1398,14 +1395,12 @@ async fn handle_luma_registration(
         "luma_registered": true,
     });
     let pool = pool.clone();
-    let wh_http = outbound_http.clone();
     let merchant_id = invoice.merchant_id.clone();
     let enc_key = config.encryption_key.clone();
     let inv_id = invoice.id.clone();
     tokio::spawn(async move {
         if let Err(e) = webhooks::dispatch_event(
             &pool,
-            &wh_http,
             &merchant_id,
             "luma.registered",
             payload,

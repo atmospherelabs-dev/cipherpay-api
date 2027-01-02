@@ -57,7 +57,6 @@ fn jittered_retry_delay_secs(attempt: i64) -> i64 {
 /// and accepts an arbitrary JSON payload.
 pub async fn dispatch_event(
     pool: &SqlitePool,
-    http: &reqwest::Client,
     merchant_id: &str,
     event: &str,
     extra: serde_json::Value,
@@ -76,10 +75,13 @@ pub async fn dispatch_event(
     };
     let webhook_secret = crate::crypto::decrypt_webhook_secret(&raw_secret, encryption_key)?;
 
-    if let Err(reason) = crate::validation::resolve_and_check_host(&webhook_url) {
-        tracing::warn!(merchant_id, url = %webhook_url, %reason, "Webhook blocked: SSRF protection");
-        return Ok(());
-    }
+    let http = match crate::validation::webhook_client(&webhook_url).await {
+        Ok(client) => client,
+        Err(reason) => {
+            tracing::warn!(merchant_id, url = %webhook_url, %reason, "Webhook blocked: SSRF protection");
+            return Ok(());
+        }
+    };
 
     let timestamp = crate::timefmt::now().format_z();
 
@@ -165,7 +167,6 @@ pub async fn dispatch_event(
 
 pub async fn retry_failed(
     pool: &SqlitePool,
-    http: &reqwest::Client,
     encryption_key: &str,
 ) -> anyhow::Result<()> {
     let now = crate::timefmt::now().format_z();
@@ -230,14 +231,17 @@ pub async fn retry_failed(
                 continue;
             }
         };
-        if let Err(reason) = crate::validation::resolve_and_check_host(&url) {
-            tracing::warn!(delivery_id = %id, %url, %reason, "Webhook retry blocked: SSRF protection");
-            sqlx::query("UPDATE webhook_deliveries SET status = 'failed' WHERE id = ?")
-                .bind(&id)
-                .execute(pool)
-                .await?;
-            continue;
-        }
+        let http = match crate::validation::webhook_client(&url).await {
+            Ok(client) => client,
+            Err(reason) => {
+                tracing::warn!(delivery_id = %id, %url, %reason, "Webhook retry blocked: SSRF protection");
+                sqlx::query("UPDATE webhook_deliveries SET status = 'failed' WHERE id = ?")
+                    .bind(&id)
+                    .execute(pool)
+                    .await?;
+                continue;
+            }
+        };
 
         let ts = crate::timefmt::now().format_z();
         let mut body: serde_json::Value = serde_json::from_str(&payload)?;
