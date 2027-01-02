@@ -611,10 +611,13 @@ pub async fn retry_webhook(
         }
     };
 
-    if let Err(reason) = crate::validation::resolve_and_check_host(&url) {
-        return HttpResponse::BadRequest()
-            .json(serde_json::json!({"error": format!("Blocked: {reason}")}));
-    }
+    let http = match crate::validation::webhook_client(&url).await {
+        Ok(client) => client,
+        Err(reason) => {
+            return HttpResponse::BadRequest()
+                .json(serde_json::json!({"error": format!("Blocked: {reason}")}));
+        }
+    };
 
     let ts = crate::timefmt::now().format_z();
     let mut body: serde_json::Value = match serde_json::from_str(&payload) {
@@ -634,13 +637,6 @@ pub async fn retry_webhook(
     let updated_payload = body.to_string();
     let signature = crate::webhooks::sign_payload_public(&secret, &ts, &updated_payload);
 
-    let http = match req.app_data::<web::Data<reqwest::Client>>() {
-        Some(c) => c.clone(),
-        None => {
-            return HttpResponse::InternalServerError()
-                .json(serde_json::json!({"error": "HTTP client unavailable"}));
-        }
-    };
     let result = http
         .post(&url)
         .header("X-CipherPay-Signature", &signature)

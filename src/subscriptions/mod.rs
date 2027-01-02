@@ -319,7 +319,6 @@ const RENEWAL_NOTICE_DAYS: i64 = 3;
 /// 4. Mark subscriptions past_due if period ended without payment
 pub async fn process_renewals(
     pool: &SqlitePool,
-    http: &reqwest::Client,
     encryption_key: &str,
     merchant_ufvks: &std::collections::HashMap<String, String>,
 ) -> anyhow::Result<u32> {
@@ -354,7 +353,6 @@ pub async fn process_renewals(
             });
             let _ = crate::webhooks::dispatch_event(
                 pool,
-                http,
                 &sub.merchant_id,
                 "subscription.paused",
                 payload,
@@ -399,7 +397,6 @@ pub async fn process_renewals(
             });
             let _ = crate::webhooks::dispatch_event(
                 pool,
-                http,
                 &sub.merchant_id,
                 "subscription.canceled",
                 payload,
@@ -502,7 +499,6 @@ pub async fn process_renewals(
                 });
                 let _ = crate::webhooks::dispatch_event(
                     pool,
-                    http,
                     &sub.merchant_id,
                     "invoice.created",
                     payload,
@@ -554,7 +550,6 @@ pub async fn process_renewals(
                             });
                             let _ = crate::webhooks::dispatch_event(
                                 pool,
-                                http,
                                 &sub.merchant_id,
                                 "subscription.renewed",
                                 payload,
@@ -605,7 +600,6 @@ pub async fn process_renewals(
         });
         let _ = crate::webhooks::dispatch_event(
             pool,
-            http,
             &sub.merchant_id,
             "subscription.past_due",
             payload,
@@ -961,7 +955,6 @@ mod tests {
         .unwrap();
         let actions = process_renewals(
             &pool,
-            &reqwest::Client::new(),
             "test_key",
             &std::collections::HashMap::new(),
         )
@@ -1046,7 +1039,6 @@ mod tests {
         assert!(err.to_string().contains("billing period has ended"));
         process_renewals(
             &pool,
-            &reqwest::Client::new(),
             "test_key",
             &std::collections::HashMap::new(),
         )
@@ -1309,9 +1301,8 @@ mod tests {
             .await
             .unwrap();
 
-        let http = reqwest::Client::new();
         let ufvks = std::collections::HashMap::new();
-        let actions = process_renewals(&pool, &http, "test_key", &ufvks)
+        let actions = process_renewals(&pool, "test_key", &ufvks)
             .await
             .unwrap();
         assert!(actions > 0);
@@ -1338,9 +1329,8 @@ mod tests {
         .await
         .unwrap();
 
-        let http = reqwest::Client::new();
         let ufvks = std::collections::HashMap::new();
-        let actions = process_renewals(&pool, &http, "test_key", &ufvks)
+        let actions = process_renewals(&pool, "test_key", &ufvks)
             .await
             .unwrap();
         assert_eq!(actions, 0);

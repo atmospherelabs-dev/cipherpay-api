@@ -1,4 +1,4 @@
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::IpAddr;
 use zcash_address::ZcashAddress;
 use zcash_protocol::PoolType;
 
@@ -208,74 +208,92 @@ pub fn validate_zcash_address(field: &str, addr: &str) -> Result<(), ValidationE
 }
 
 fn is_private_host(host: &str) -> bool {
-    let lower = host.to_lowercase();
-    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".internal") {
+    let lower = host.trim_end_matches('.').to_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+    {
         return true;
     }
 
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return is_private_ip(&ip);
-    }
-
-    false
+    // url::Url keeps the brackets around an IPv6 host.
+    let literal = lower.trim_start_matches('[').trim_end_matches(']');
+    literal.parse::<IpAddr>().is_ok_and(|ip| is_private_ip(&ip))
 }
 
+/// True for every address that is not an ordinary public one.
 pub fn is_private_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || (v4.octets()[0] == 169 && v4.octets()[1] == 254)
-                || v4.is_broadcast()
-                || v4.is_unspecified()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (b & 0xc0) == 64) // carrier-grade NAT (100.64.0.0/10)
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b & 0xfe) == 18) // benchmarking (198.18.0.0/15)
         }
         IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.octets()[0] == 0xfd        // unique-local (fd00::/8)
-                || v6.octets()[0] == 0xfc        // unique-local (fc00::/8)
-                || (v6.octets()[0] == 0xfe && (v6.octets()[1] & 0xc0) == 0x80) // link-local (fe80::/10)
+            // Only 2000::/3 is public. That leaves out loopback, unique-local,
+            // link-local, multicast, NAT64 and IPv4-mapped (::ffff:127.0.0.1).
+            // 6to4 (2002::/16) and Teredo (2001::/32) carry an IPv4 address.
+            let s = v6.segments();
+            (s[0] & 0xe000) != 0x2000 || s[0] == 0x2002 || (s[0] == 0x2001 && s[1] == 0)
         }
     }
 }
 
-/// DNS-level SSRF check: resolve hostname and verify none of the IPs are private.
-/// Used at webhook dispatch time (not at URL save time) to catch DNS rebinding.
-/// Fails closed: if DNS resolution fails, the request is blocked.
-pub fn resolve_and_check_host(url: &str) -> Result<(), String> {
-    let parsed = match url::Url::parse(url) {
-        Ok(u) => u,
-        Err(_) => return Err("invalid URL".to_string()),
-    };
+/// The only HTTP client that may call a URL a merchant chose.
+///
+/// The host is resolved once, every address is checked, and the client is
+/// pinned to those addresses, so a second DNS answer cannot point it inside.
+/// Redirects are not followed: their target would skip these checks.
+/// Fails closed if DNS resolution fails.
+pub async fn webhook_client(url: &str) -> Result<reqwest::Client, String> {
+    let parsed = url::Url::parse(url).map_err(|_| "invalid URL".to_string())?;
+    let host = parsed.host_str().ok_or("missing hostname")?;
 
-    let host = match parsed.host_str() {
-        Some(h) => h,
-        None => return Err("missing hostname".to_string()),
-    };
-
-    if parsed.username() != "" || parsed.password().is_some() {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("URL must use http or https".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("URL must not contain credentials".to_string());
     }
-
-    let port = parsed.port().unwrap_or(443);
-    let with_port = format!("{}:{}", host, port);
-
-    match with_port.to_socket_addrs() {
-        Ok(addrs) => {
-            let addrs: Vec<_> = addrs.collect();
-            if addrs.is_empty() {
-                return Err("DNS resolved to no addresses".to_string());
-            }
-            for addr in &addrs {
-                if is_private_ip(&addr.ip()) {
-                    return Err(format!("webhook URL resolves to private IP: {}", addr.ip()));
-                }
-            }
-            Ok(())
-        }
-        Err(e) => Err(format!("DNS resolution failed: {}", e)),
+    if is_private_host(host) {
+        return Err("webhook URL points to a private address".to_string());
     }
+
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<_> = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host(format!("{host}:{port}")),
+    )
+    .await
+    .map_err(|_| "DNS resolution timed out".to_string())?
+    .map_err(|e| format!("DNS resolution failed: {e}"))?
+    .collect();
+    if addrs.is_empty() {
+        return Err("DNS resolved to no addresses".to_string());
+    }
+    if let Some(addr) = addrs.iter().find(|a| is_private_ip(&a.ip())) {
+        return Err(format!("webhook URL resolves to private IP: {}", addr.ip()));
+    }
+
+    pinned_client(host, &addrs).map_err(|e| format!("HTTP client: {e}"))
+}
+
+fn pinned_client(host: &str, addrs: &[std::net::SocketAddr]) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent("CipherPay/1.0")
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .resolve_to_addrs(host, addrs)
+        .build()
 }
 
 #[cfg(test)]
@@ -392,6 +410,63 @@ mod tests {
         assert!(validate_image_position("pos", "left top").is_err());
         assert!(validate_image_position("pos", "expression(alert(1))").is_err());
         assert!(validate_image_position("pos", "").is_err());
+    }
+
+    #[test]
+    fn private_addresses_in_every_spelling_are_refused() {
+        for host in [
+            "127.0.0.1", "127.1", "2130706433", "0x7f000001", "0.0.0.0", "100.64.0.1",
+            "[::1]", "[::]", "[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "[::ffff:169.254.169.254]",
+            "[::127.0.0.1]", "[64:ff9b::7f00:1]", "[2002:7f00:1::]", "[fd00::1]", "[fe80::1]",
+            "localhost", "localhost.", "a.localhost",
+        ] {
+            let url = format!("https://{host}:2019/config/");
+            assert!(validate_webhook_url("url", &url, true).is_err(), "{url}");
+        }
+        assert!(validate_webhook_url("url", "https://8.8.8.8/hook", true).is_ok());
+        assert!(validate_webhook_url("url", "https://[2607:f8b0:4004:800::200e]/", true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn webhook_client_refuses_internal_targets() {
+        for url in [
+            "http://127.0.0.1:2019/stop",
+            "http://[::ffff:7f00:1]:2019/stop",
+            "http://169.254.169.254/metadata/v1.json",
+            "http://localhost:3080/",
+            "http://user:pass@example.com/",
+            "ftp://example.com/",
+        ] {
+            assert!(webhook_client(url).await.is_err(), "{url}");
+        }
+    }
+
+    /// A public endpoint answering with a redirect to an internal one must not reach it.
+    #[tokio::test]
+    async fn webhook_client_does_not_follow_redirects_and_stays_pinned() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for status in ["302 Found", "307 Temporary Redirect", "308 Permanent Redirect"] {
+            let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let outside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = inside.local_addr().unwrap();
+            let addr = outside.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = outside.accept().await.unwrap();
+                let _ = socket.read(&mut [0u8; 4096]).await;
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nLocation: http://{target}/stop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            });
+            // The name does not exist in DNS: only the pinned address can answer.
+            let client = pinned_client("hook.invalid", &[addr]).unwrap();
+            let url = format!("http://hook.invalid:{}/", addr.port());
+            let response = client.post(url).body("{}").send().await.unwrap();
+            assert!(response.status().is_redirection());
+            let reached =
+                tokio::time::timeout(std::time::Duration::from_millis(200), inside.accept()).await;
+            assert!(reached.is_err(), "{status} reached the internal service");
+        }
     }
 
     #[test]
