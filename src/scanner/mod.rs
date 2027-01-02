@@ -1764,6 +1764,8 @@ mod nu7_block_scan_tests {
             webauthn_rp_id: "localhost".into(),
             webauthn_rp_origin: "http://localhost".into(),
             referrals_enabled: false,
+            key_alert_hashes: vec![],
+            alert_webhook: None,
         }
     }
 
