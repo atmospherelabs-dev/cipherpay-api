@@ -328,7 +328,7 @@ fn refresh_key_cache<'a>(
         }
         if let Some(ufvk) = fee_ufvk {
             match decrypt::prepare_keys(ufvk) {
-                Ok(k) => keys.push(("__platform_fee__".to_string(), k)),
+                Ok(k) => keys.push((matching::PLATFORM_FEE.to_string(), k)),
                 Err(e) => tracing::warn!(error = %e, "Failed to prepare fee wallet PIVK"),
             }
         }

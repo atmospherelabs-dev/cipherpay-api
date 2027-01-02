@@ -671,3 +671,44 @@ async fn a_late_payment_is_reported_after_a_long_outage() {
     shop.scan_blocks().await.unwrap();
     assert_eq!(shop.late().await, PAID);
 }
+
+/// The bill belongs to the merchant but is paid to CipherPay's wallet, which only the fee key
+/// can read.
+#[tokio::test]
+async fn paying_the_fee_bill_restores_the_account() {
+    use zcash_address::unified::{Address, Encoding, Receiver, Revision, Uitem};
+    let mut shop = Shop::new().await;
+    let (_, fee_key, receiver) = decrypt::tests::payment_to_test_merchant();
+    let fee_address = Address::try_from_items(Revision::R0, vec![Uitem::Data(Receiver::Orchard(receiver))])
+        .unwrap()
+        .encode(&zcash_protocol::consensus::NetworkType::Test);
+    shop.config.fee_ufvk = Some(fee_key);
+    shop.config.fee_address = Some(fee_address.clone());
+    shop.config.fee_rate = 0.01;
+    sqlx::query("UPDATE merchants SET ufvk = 'another-wallet', billing_status = 'suspended'")
+        .execute(&shop.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO billing_cycles (id, merchant_id, period_start, period_end, status, grace_until,
+             total_fees_zatoshis, outstanding_zatoshis, total_fees_zec, outstanding_zec)
+         VALUES ('bill', 'm', ?1, ?1, 'suspended', ?1, ?2, ?2, ?2 / 1e8, ?2 / 1e8)",
+    )
+    .bind(ago(60 * 24).format_z()).bind(PAID).execute(&shop.pool).await.unwrap();
+    let (bill, owed) = billing::settle(&shop.pool, "m", &fee_address, 900.0, 1000.0)
+        .await.unwrap().unwrap();
+    assert_eq!(owed, PAID);
+
+    let http = reqwest::Client::new();
+    let memo = invoices::get_invoice(&shop.pool, &bill).await.unwrap().unwrap().memo_code;
+    for (memo, expected) in [("SETTLE-00000000", "pending"), (memo.as_str(), "detected")] {
+        let raw_hex = decrypt::tests::payment_with_memo(memo).0;
+        let push = ws::MempoolPush { txid: decrypt::tests::txid_of(&raw_hex), raw_hex, received_at: now() };
+        process_ws_mempool_tx(&shop.config, &shop.pool, &http, &http, &push, &mut None).await.unwrap();
+        let invoice = invoices::get_invoice(&shop.pool, &bill).await.unwrap().unwrap();
+        assert_eq!(invoice.status, expected);
+    }
+    assert!(invoices::mark_confirmed(&shop.pool, &bill, None, None).await.unwrap());
+    billing::check_settlement_payments(&shop.pool, &shop.config).await.unwrap();
+    let status: String = sqlx::query_scalar("SELECT billing_status FROM merchants WHERE id = 'm'")
+        .fetch_one(&shop.pool).await.unwrap();
+    assert_eq!(status, "active");
+}
