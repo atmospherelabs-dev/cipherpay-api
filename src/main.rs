@@ -243,6 +243,8 @@ async fn main() -> anyhow::Result<()> {
         config.encryption_key.clone(),
     );
 
+    let decoy_keys = api_keys::decoy::DecoyKeys::new(&config, http_client.clone());
+
     HttpServer::new(move || {
         let cors = if config.is_testnet() {
             Cors::default()
@@ -283,6 +285,9 @@ async fn main() -> anyhow::Result<()> {
                     ))
                     .add(("Cache-Control", "private, no-store")),
             )
+            // Outermost, so it also sees requests the rate limiter refuses.
+            .wrap(middleware::from_fn(api_keys::decoy::watch))
+            .app_data(web::ThinData(decoy_keys.clone()))
             .app_data(web::JsonConfig::default().limit(65_536))
             .app_data(web::Data::new(pool.clone()))
             .app_data(web::Data::new(config.clone()))

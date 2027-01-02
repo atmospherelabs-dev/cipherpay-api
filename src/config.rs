@@ -36,6 +36,10 @@ pub struct Config {
     /// Referral program (codes, applying a code, billing summary). Off unless
     /// REFERRALS_ENABLED=true; fee-policy tables and migrations run either way.
     pub referrals_enabled: bool,
+    /// SHA-256 hashes of decoy API keys (see `api_keys::decoy`). Empty = off.
+    pub decoy_api_key_hashes: Vec<String>,
+    /// Operator alert URL; the URL-encoded message is appended to it.
+    pub alert_webhook: Option<String>,
 }
 
 impl Config {
@@ -46,6 +50,13 @@ impl Config {
             .unwrap_or_else(|_| default_explorer_url(&network).into());
         Ok(Self {
             referrals_enabled: flag_enabled(env::var("REFERRALS_ENABLED").ok().as_deref()),
+            decoy_api_key_hashes: env::var("DECOY_API_KEY_HASHES")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            alert_webhook: env::var("ALERT_WEBHOOK").ok().filter(|s| !s.is_empty()),
             database_url: env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:cipherpay.db".into()),
             cipherscan_api_url: api_url.trim_end_matches('/').to_string(),
             network,

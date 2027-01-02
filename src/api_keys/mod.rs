@@ -9,6 +9,8 @@
 //! `merchants.api_key_hash` column. Scope enforcement is one binary check at
 //! the route handler — see [`crate::api::auth::require_full_or_session`].
 
+pub mod decoy;
+
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use uuid::Uuid;
