@@ -543,6 +543,10 @@ pub(crate) mod tests {
     /// A v7 transaction paying 1,234,567 (Orchard) plus 765,433 (Ironwood) zatoshis to one
     /// receiver. Returns its hex, the merchant's UFVK and the receiver.
     pub fn payment_to_test_merchant() -> (String, String, [u8; 43]) {
+        payment_with_memo("CP-TEST")
+    }
+
+    pub fn payment_with_memo(text: &str) -> (String, String, [u8; 43]) {
         use orchard::{
             bundle::Authorized,
             note::{ExtractedNoteCommitment, NoteVersion, RandomSeed, Rho},
@@ -568,7 +572,7 @@ pub(crate) mod tests {
             let note = Note::from_parts(recipient, NoteValue::from_raw(amount), rho, seed, version)
                 .unwrap();
             let mut memo = [0; 512];
-            memo[..7].copy_from_slice(b"CP-TEST");
+            memo[..text.len()].copy_from_slice(text.as_bytes());
             // Encryption uses the note's own version for the plaintext lead byte.
             let encryptor = OrchardNoteEncryption::new(None, note, memo);
             let mut encrypted = action.encrypted_note().clone();
@@ -623,9 +627,12 @@ pub(crate) mod tests {
     pub fn payment_txid() -> &'static str {
         static TXID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         TXID.get_or_init(|| {
-            let bytes = hex::decode(payment_to_test_merchant().0).unwrap();
-            parse_transaction(&bytes).unwrap().0.txid().to_string()
+            txid_of(&payment_to_test_merchant().0)
         })
+    }
+
+    pub fn txid_of(raw_hex: &str) -> String {
+        parse_transaction(&hex::decode(raw_hex).unwrap()).unwrap().0.txid().to_string()
     }
 
     #[test]

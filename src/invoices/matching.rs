@@ -2,6 +2,19 @@ use super::Invoice;
 use std::collections::HashMap;
 use zcash_address::unified::{Container, Encoding, Receiver, Revision, Uitem};
 
+/// Names the fee wallet's key among the merchants' keys.
+pub const PLATFORM_FEE: &str = "__platform_fee__";
+
+/// Whose key must decrypt a payment to this invoice. A merchant's fee bill is stored under
+/// that merchant but paid to CipherPay.
+fn payee(inv: &Invoice) -> &str {
+    if inv.memo_code.starts_with("SETTLE-") {
+        PLATFORM_FEE
+    } else {
+        &inv.merchant_id
+    }
+}
+
 /// Both the decrypting merchant and exact receiver are part of the payment identity.
 pub struct InvoiceIndex<'a> {
     by_address: HashMap<(&'a str, &'a str), &'a Invoice>,
@@ -42,7 +55,7 @@ impl<'a> InvoiceIndex<'a> {
         // Legacy shared addresses require an exact memo, never substring matching.
         let memo = memo_text.trim();
         self.legacy.iter().find_map(|(inv, receiver)| {
-            (inv.merchant_id == merchant_id
+            (payee(inv) == merchant_id
                 && receiver == recipient_hex
                 && !memo.is_empty()
                 && inv.memo_code == memo)
@@ -102,5 +115,17 @@ mod tests {
         assert!(index.find("b", &receiver, "CP-12345678").is_none());
         assert!(index.find("a", "wrong", "CP-12345678").is_none());
         assert!(index.find("a", &receiver, "prefix CP-12345678").is_none());
+        assert!(index.find(PLATFORM_FEE, &receiver, "CP-12345678").is_none());
+
+        let mut bill = invoices[0].clone();
+        bill.memo_code = "SETTLE-12345678".into();
+        let bills = vec![bill];
+        let index = InvoiceIndex::build(&bills);
+        assert!(index.find(PLATFORM_FEE, &receiver, "SETTLE-12345678").is_some());
+        assert!(index.find(PLATFORM_FEE, &receiver, "SETTLE-87654321").is_none());
+        assert!(index.find(PLATFORM_FEE, &receiver, "").is_none());
+        assert!(index.find(PLATFORM_FEE, "wrong", "SETTLE-12345678").is_none());
+        // Never by the merchant's own key: a wallet held by both would count it twice.
+        assert!(index.find("a", &receiver, "SETTLE-12345678").is_none());
     }
 }
